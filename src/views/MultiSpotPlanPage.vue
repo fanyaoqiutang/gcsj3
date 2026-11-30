@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿<!--
+﻿<!--
   【页面 3：多景点游览规划 · 严格对齐总体设计文档】
   非多日/Day分组业务，是 TSP 多点串联游览
   左侧：批量添加 POI / TSP自动/手动排序 / 游览时长约束 / 出行模式 / 封闭道路
@@ -98,10 +98,9 @@
       </button>
     </aside>
 
-    <!-- ========== 中间地图（真实 OpenLayers） ========== -->
+    <!-- ========== 中间地图 ========== -->
     <main class="plan-center">
-      <MapContainer ref="mapRef" />
-      <!-- 景点计数角标（浮在地图左下） -->
+      <MapContainer ref="mapRef" @poi-click="onPoiClick" />
       <div v-if="store.multiPoiList.length" class="poi-count-badge sticky-card">
         🎯 已选 <strong>{{ store.multiPoiList.length }}</strong> 个景点
       </div>
@@ -212,29 +211,60 @@
         </div>
       </div>
     </aside>
+
+    <!-- ========== POI 便利贴弹窗（右下，与首页/单点页一致） ========== -->
+    <div v-if="showPoiPopup" class="poi-popup sticky-card">
+      <button class="popup-close" @click="showPoiPopup=false">✕</button>
+      <img v-if="currentPoi?.imageUrl" :src="currentPoi.imageUrl" class="poi-img" />
+      <div class="poi-title-row">
+        <h3>{{ currentPoi?.name }}</h3>
+        <button class="tts-btn" :class="{ speaking: ttsSpeaking }"
+          :title="ttsSpeaking ? '⏹️ 停止播报' : '🔊 朗读景点介绍'"
+          @click="toggleSpeakPoi">
+          {{ ttsSpeaking ? '⏹️' : '🔊' }}
+        </button>
+      </div>
+      <p class="poi-desc">{{ currentPoi?.description }}</p>
+      <div class="poi-meta">
+        <span>👥 人流 {{ currentPoi?.crowdIndex }}/5</span>
+        <span>⏱️ 停留 {{ currentPoi?.stayDuration }}min</span>
+      </div>
+      <div class="popup-btns">
+        <button
+          v-if="!isPoiAdded"
+          class="btn-primary"
+          @click="addPoiToList"
+        >➕ 加入景点列表</button>
+        <button v-else class="btn-secondary" disabled>✅ 已加入</button>
+      </div>
+    </div>
   </div>
 </template>
 
 <script setup>
-import { ref, watch, computed, onMounted } from 'vue'
+import { ref, watch, computed, onMounted, onUnmounted } from 'vue'
 import draggable from 'vuedraggable'
 import MapContainer from '@/components/MapContainer.vue'
 import TripTimeline from '@/components/TripTimeline.vue'
 import { useGlobalStore } from '@/store'
 import { routeApi } from '@/api/route'
 import { fetchScenicPois } from '@/api/scenicPois'
+import { speak, stopSpeak } from '@/utils/speech'
 
 const store = useGlobalStore()
 const mapRef = ref(null)
 const availablePois = ref([])
 const poiListLoading = ref(false)
 
-// 页面初始化拉取 GeoServer WFS POI（失败降级 mock）
+// 🔴 onMounted：设 click-poi 模式 + 拉景点列表
 onMounted(async () => {
+  mapRef.value?.setClickMode?.('click-poi')
   poiListLoading.value = true
   availablePois.value = await fetchScenicPois()
   poiListLoading.value = false
 })
+// 🔴 页面卸载：清理 POI 高亮淡化状态，防止残留
+onUnmounted(() => mapRef.value?.resetPoiMarkers?.())
 
 const sortMode = ref('tsp')
 const travelMode = ref('walk')
@@ -242,6 +272,48 @@ const timeLimit = ref(240)
 const blockedSel = ref('')
 const loading = ref(false)
 const schemeList = ref([])
+
+// ========== 勾选联动地图 POI 高亮/淡化 ==========
+// 选中景点 → 突出显示 + 其余淡化；清空 → 全部还原
+watch(() => store.multiPoiList.map(p => p.id), ids => {
+  if (!ids || ids.length === 0) {
+    mapRef.value?.resetPoiMarkers?.()
+  } else {
+    mapRef.value?.dimOtherPoiMarkers?.(ids)
+  }
+}, { deep: true })
+
+// ========== POI 便利贴弹窗 ==========
+const showPoiPopup = ref(false)
+const currentPoi = ref(null)
+const isPoiAdded = computed(() =>
+  currentPoi.value ? store.multiPoiList.some(p => p.id === currentPoi.value.id) : false
+)
+function onPoiClick(poiData) { currentPoi.value = poiData; showPoiPopup.value = true }
+function addPoiToList() {
+  if (!currentPoi.value || isPoiAdded.value) return
+  store.addMultiPoi({
+    id: currentPoi.value.id,
+    name: currentPoi.value.name,
+    lon: currentPoi.value.lon,
+    lat: currentPoi.value.lat,
+    stayMinutes: currentPoi.value.stayDuration || 30
+  })
+}
+
+// ========== TTS 播报 ==========
+const ttsSpeaking = ref(false)
+function toggleSpeakPoi() {
+  if (ttsSpeaking.value) {
+    stopSpeak(); ttsSpeaking.value = false; return
+  }
+  if (!currentPoi.value) return
+  const p = currentPoi.value
+  const r = speak(`欢迎来到${p.name}。${p.description || ''}。建议停留${p.stayDuration || 30}分钟。`, {
+    onEnd: () => ttsSpeaking.value = false
+  }, { profile: 'poi' })
+  if (r.ok) ttsSpeaking.value = true
+}
 
 // 🔍 POI 搜索
 const poiKeyword = ref('')
@@ -279,27 +351,31 @@ watch(() => store.currentSchemeId, id => {
 
 // ========== 规划完成 → MapContainer 多方案分色渲染 ==========
 watch(schemeList, list => {
-  // 空数组：清干净所有路线 + 漫游状态
-  if (!list.length || list.length === 0) {
+  try {
+    // 空数组：清干净所有路线 + 漫游状态
+    if (!list.length) {
+      mapRef.value?.clearAll?.()
+      store.clearCurrentScheme()
+      return
+    }
+    // 正常：先清空旧路线，再逐条渲染
+    if (!store.currentSchemeId) store.setCurrentScheme(list[0].schemeId)
     mapRef.value?.clearAll?.()
-    store.clearCurrentScheme()
-    return
-  }
-  // 正常：先清空旧路线，再逐条渲染
-  if (!store.currentSchemeId) store.setCurrentScheme(list[0].schemeId)
-  mapRef.value?.clearAll?.()
-  list.forEach(scheme => {
-    const gj = scheme.routeGeoJson
-    if (!gj) return
-    const coords = gj.features[0].geometry.coordinates
-    mapRef.value?.addRouteOption({
-      optionId: scheme.schemeId,
-      mode: travelMode.value,
-      color: schemeColor(scheme.schemeId),
-      coordinates: coords
+    list.forEach(scheme => {
+      const gj = scheme.routeGeoJson
+      if (!gj?.features?.[0]?.geometry?.coordinates) return
+      const coords = gj.features[0].geometry.coordinates
+      mapRef.value?.addRouteOption?.({
+        optionId: scheme.schemeId,
+        mode: travelMode.value,
+        color: schemeColor(scheme.schemeId),
+        coordinates: coords
+      })
     })
-  })
-  setTimeout(() => mapRef.value?.fitAllRoutes?.(), 100)
+    setTimeout(() => mapRef.value?.fitAllRoutes?.(), 100)
+  } catch (e) {
+    console.warn('[MultiSpot] 路线渲染异常（不影响规划结果）:', e)
+  }
 })
 
 function togglePoi(p) {
@@ -477,4 +553,18 @@ async function regenerateManual() {
 .poi-count-badge strong { color:var(--color-primary); font-size:14px; }
 /* plan-center 需要 position:relative */
 .plan-center { position:relative; }
+/* ========== POI 弹窗 + 朗读 ========== */
+.poi-popup { position: absolute; right: 18px; bottom: 60px; width: 280px; z-index: 10; background: #faf5ee; border: 1px solid #d4a574; border-radius: 10px; padding: 14px; box-shadow: 0 6px 20px rgba(100,60,40,.2); }
+.poi-popup .popup-close { position: absolute; top: 6px; right: 10px; border: none; background: transparent; font-size: 16px; cursor: pointer; color: #888; }
+.poi-img { width: 100%; height: 120px; border-radius: 6px; overflow: hidden; margin-bottom: 8px; }
+.poi-img img { width: 100%; height: 100%; object-fit: cover; }
+.poi-title-row { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+.poi-title { font-size: 16px; color: #4a2c1a; flex: 1; }
+.poi-desc { font-size: 12px; color: #6b4a38; line-height: 1.5; margin-bottom: 8px; }
+.poi-meta { font-size: 12px; color: #8b6f5e; margin-bottom: 10px; }
+.tts-btn { background: transparent; border: 1px solid #d4a574; border-radius: 50%; width: 28px; height: 28px; cursor: pointer; font-size: 14px; display: flex; align-items: center; justify-content: center; transition: all .2s; }
+.tts-btn:hover { background: #c44536; color: #fff; }
+.tts-btn.speaking { background: #c44536; color: #fff; animation: tts-pulse 1.2s infinite; }
+@keyframes tts-pulse { 0%,100% { transform: scale(1); } 50% { transform: scale(1.15); } }
+
 </style>

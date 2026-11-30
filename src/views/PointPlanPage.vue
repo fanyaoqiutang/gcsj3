@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿<template>
+﻿<template>
   <div class="page-point-plan">
 
     <!-- ========== 左侧参数面板 ========== -->
@@ -67,8 +67,6 @@
           </div>
           <div class="ep-coord-hint">{{ store.selectedEnd ? format(store.selectedEnd) : '未设置' }}</div>
         </div>
-
-        <div class="hint-row">💡 也可点右上角「📍选点」在地图上点击拾取</div>
 
         <div class="btn-row">
           <button v-if="!store.isSelectPointMode" class="btn-secondary flex1" @click="store.toggleSelectPoint()">📍 开启选点</button>
@@ -179,6 +177,29 @@
         </div>
       </div>
     </aside>
+
+    <!-- ========== POI 便利贴弹窗（右下，点击地图 POI 弹出） ========== -->
+    <div v-if="showPoiPopup" class="poi-popup sticky-card">
+      <button class="popup-close" @click="showPoiPopup=false">✕</button>
+      <img v-if="currentPoi?.imageUrl" :src="currentPoi.imageUrl" class="poi-img" />
+      <div class="poi-title-row">
+        <h3>{{ currentPoi?.name }}</h3>
+        <button class="tts-btn" :class="{ speaking: ttsSpeaking }"
+          :title="ttsSpeaking ? '⏹️ 停止播报' : '🔊 朗读景点介绍'"
+          @click="toggleSpeakPoi">
+          {{ ttsSpeaking ? '⏹️' : '🔊' }}
+        </button>
+      </div>
+      <p class="poi-desc">{{ currentPoi?.description }}</p>
+      <div class="poi-meta">
+        <span>👥 人流 {{ currentPoi?.crowdIndex }}/5</span>
+        <span>⏱️ 停留 {{ currentPoi?.stayDuration }}min</span>
+      </div>
+      <div class="popup-btns">
+        <button class="btn-primary" @click="setPoiAs('start')">📍 设为起点</button>
+        <button class="btn-secondary" @click="setPoiAs('end')">🎯 设为终点</button>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -190,6 +211,7 @@ import { useGlobalStore } from '@/store'
 import { routeApi } from '@/api/route'
 import { wgs84ToWebMerc } from '@/utils'
 import { fetchScenicPois } from '@/api/scenicPois'
+import { speak, stopSpeak } from '@/utils/speech'
 
 // 🎯 GeoServer WFS 拉取的景点候选（失败自动降级 mockPois）
 const allPois = ref([])
@@ -281,10 +303,18 @@ const schemeList = ref([])
 
 // ========== 页面初始化 ==========
 onMounted(() => {
-  // 单点规划页进入「拾取起终点」模式（由 store.isSelectPointMode 控制）
-  // 但 MapContainer 默认是 'pick-endpoint'，所以不需要额外切换
-  // 只需要让 MapContainer 不响应 POI 点击弹窗（首页的逻辑）
+  // 🔴 默认 click-poi：点地图 POI → 弹窗 → 🔊 朗读可见
+  mapRef.value?.setClickMode?.('click-poi')
 })
+
+// 🔴 watch store.isSelectPointMode → 用户手动切选点模式
+watch(() => store.isSelectPointMode, (on) => {
+  if (on) {
+    mapRef.value?.setClickMode?.('pick-endpoint')
+  } else {
+    mapRef.value?.setClickMode?.('click-poi')
+  }
+}, { immediate: true })
 
 // ========== MapContainer → store 起终点联动 ==========
 function onPointsPicked({ start, end }) {
@@ -293,9 +323,35 @@ function onPointsPicked({ start, end }) {
   if (start) store.setSelectedStart({ name: '起点', lon: start[0], lat: start[1] })
   if (end)   store.setSelectedEnd({ name: '终点', lon: end[0], lat: end[1] })
 }
+// ========== POI 便利贴弹窗 ==========
+const showPoiPopup = ref(false)
+const currentPoi = ref(null)
+
 function onPoiClick(poiData) {
-  // 规划页点 POI 不需要弹窗，可选：自动设为起点/终点
-  console.log('[PointPlan] POI 被点击:', poiData.name, '（可接入自动填充起终点）')
+  currentPoi.value = poiData
+  showPoiPopup.value = true
+  // 如果当前正在选起点/终点模式，弹窗打开后也可以直接从弹窗按钮设
+}
+
+// ========== TTS 播报 ==========
+const ttsSpeaking = ref(false)
+function toggleSpeakPoi() {
+  if (ttsSpeaking.value) {
+    stopSpeak(); ttsSpeaking.value = false; return
+  }
+  if (!currentPoi.value) return
+  const p = currentPoi.value
+  const text = `景点：${p.name}。${p.description || ''}。建议停留 ${p.stayDuration || 30} 分钟。`
+  const r = speak(text, { onEnd: () => ttsSpeaking.value = false }, { profile: 'poi' })
+  if (r.ok) ttsSpeaking.value = true
+}
+
+function setPoiAs(which) {
+  if (!currentPoi.value) return
+  const poi = { name: currentPoi.value.name, lon: currentPoi.value.lon, lat: currentPoi.value.lat }
+  if (which === 'start') store.setSelectedStart(poi)
+  else store.setSelectedEnd(poi)
+  showPoiPopup.value = false
 }
 
 // ========== 封闭道路 → MapContainer 渲染红色高亮 ==========
@@ -320,27 +376,31 @@ watch(() => store.currentSchemeId, id => {
 
 // ========== 规划完成 → MapContainer 分色渲染多方案路线 ==========
 watch(schemeList, list => {
-  // 空数组：清干净所有路线 + 方案
-  if (!list.length || list.length === 0) {
+  try {
+    // 空数组：清干净所有路线 + 方案
+    if (!list.length) {
+      mapRef.value?.clearAll?.()
+      store.setCurrentScheme('')
+      return
+    }
+    // 正常：先清空旧路线，再逐条渲染
+    if (!store.currentSchemeId) store.setCurrentScheme(list[0].schemeId)
     mapRef.value?.clearAll?.()
-    store.setCurrentScheme('')
-    return
-  }
-  // 正常：先清空旧路线，再逐条渲染
-  if (!store.currentSchemeId) store.setCurrentScheme(list[0].schemeId)
-  mapRef.value?.clearAll?.()
-  list.forEach(scheme => {
-    const gj = scheme.routeGeoJson
-    if (!gj) return
-    const coords = gj.features[0].geometry.coordinates
-    mapRef.value?.addRouteOption({
-      optionId: scheme.schemeId,
-      mode: travelMode.value,
-      color: schemeColor(scheme.schemeId),
-      coordinates: coords
+    list.forEach(scheme => {
+      const gj = scheme.routeGeoJson
+      if (!gj?.features?.[0]?.geometry?.coordinates) return
+      const coords = gj.features[0].geometry.coordinates
+      mapRef.value?.addRouteOption?.({
+        optionId: scheme.schemeId,
+        mode: travelMode.value,
+        color: schemeColor(scheme.schemeId),
+        coordinates: coords
+      })
     })
-  })
-  setTimeout(() => mapRef.value?.fitAllRoutes?.(), 100)
+    setTimeout(() => mapRef.value?.fitAllRoutes?.(), 100)
+  } catch (e) {
+    console.warn('[PointPlan] 路线渲染异常（不影响规划结果）:', e)
+  }
 })
 
 const activeScheme = computed(() => schemeList.value.find(s => s.schemeId === store.currentSchemeId) || null)
@@ -468,4 +528,27 @@ async function handlePlan() {
 }
 /* plan-center 需要 position:relative 让 pick-hint 绝对定位 */
 .plan-center { position:relative; }
+
+/* ========== POI 弹窗喇叭按钮 ========== */
+.poi-title-row {
+  display:flex; align-items:center; justify-content:space-between;
+  margin:4px 0 6px;
+}
+.poi-title-row h3 { margin:0; }
+.tts-btn {
+  width:26px; height:26px; border-radius:50%;
+  border:1px solid var(--color-primary, #c44536);
+  background:#fff; cursor:pointer; font-size:12px;
+  display:flex; align-items:center; justify-content:center;
+  transition:all 0.15s;
+}
+.tts-btn:hover { background:var(--color-primary, #c44536); color:#fff; }
+.tts-btn.speaking {
+  background:var(--color-primary, #c44536); color:#fff;
+  animation: tts-breathe 1.4s ease-in-out infinite;
+}
+@keyframes tts-breathe {
+  0%,100% { transform:scale(1); }
+  50%     { transform:scale(1.12); }
+}
 </style>

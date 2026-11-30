@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿<template>
+﻿<template>
   <div ref="mapContainerRef" class="map-container"></div>
 </template>
 
@@ -21,14 +21,16 @@ import Style from 'ol/style/Style'
 import Circle from 'ol/style/Circle'
 import Fill from 'ol/style/Fill'
 import Stroke from 'ol/style/Stroke'
+import Text from 'ol/style/Text'
 import { wgs84ToWebMerc, webMercToWgs84 } from '@/utils'
+import { mockPois } from '@/data/mockPois'
 import { fetchScenicPois } from '@/api/scenicPois'
 import { GEOSERVER_CONFIG } from '@/config/geoserver'
 
 const store = useGlobalStore()
 const mapContainerRef = ref(null)
 let mapInstance = null
-const currentClickMode = ref('pick-endpoint')
+const currentClickMode = ref('click-poi')  // ✅ 默认：首页就是点POI弹便利贴；单点规划页会自己setClickMode('pick-endpoint')
 
 let poiMarkerLayer = null    // 🎯 本地 POI hitTest 载体（透明！永不画 style）
 let poiInteractionLayer = null // 🎨 顶层交互反馈层：hover 高亮/筛选淡化/剔除标记
@@ -50,15 +52,27 @@ const emit = defineEmits(['poi-click', 'points-picked', 'poi-hover'])
 
 onMounted(async () => {
   initMap()
-  // 本地 poi-marker 图层也对齐 GeoServer WFS 数据（保持 hover/点击联动位置一致）
-  const pois = await fetchScenicPois()
-  renderPois(poiMarkerLayer, pois)
-  // 🔴 resize 监听：窗口尺寸 / 侧边栏折叠展开时重算画布
+  // initMap() 里已用 mockPois 预填充 poiMarkerLayer（防止 WFS 延迟导致 hitTest 空白）
+  // WFS 回来后覆盖
+  try {
+    const pois = await fetchScenicPois()
+    renderPois(poiMarkerLayer, pois)
+  } catch (e) {
+    if (store.isDebugMode) console.warn('[MapContainer] WFS 拉 POI 失败，保留 mock:', e?.message)
+  }
   window.addEventListener('resize', _onWindowResize)
+  // 🔴 全局桥接：给 App.vue 语音指令 / 全局悬浮控件调用
+  window.__mapBridge = {
+    resetView,
+    setLayerVisible,
+    clearRouteAndMarkers,
+    setClickMode,
+  }
 })
 onUnmounted(() => {
   window.removeEventListener('resize', _onWindowResize)
   if (mapInstance) { mapInstance.setTarget(null); mapInstance = null }
+  if (window.__mapBridge?.resetView === resetView) window.__mapBridge = null
 })
 function _onWindowResize() {
   mapInstance?.updateSize()
@@ -97,15 +111,24 @@ function initMap() {
   const wmsSubwayStation = createWmsLayer('gs-subway-station', GEOSERVER_CONFIG.LAYERS.SUBWAY_STATION.name, GEOSERVER_CONFIG.LAYERS.SUBWAY_STATION.label)
   const wmsScenicPoint   = createWmsLayer('gs-scenic-point',   GEOSERVER_CONFIG.LAYERS.SCENIC_POINT.name,   GEOSERVER_CONFIG.LAYERS.SCENIC_POINT.label)
 
-  // ========== 本地交互层（样式透明，仅用于 hitTest / 收藏光晕 / hover 联动） ==========
+  // ========== 本地 POI hitTest 载体 + 极淡视觉 ==========
+  // GeoServer WMS 负责景点点位渲染（棕色文字+小圆点）。
+  // 本地层用极淡色圆点兜底：hover 前几乎看不见，hover 时 poiInteractionLayer 高亮接管视觉，
+  // 点本地未命中还会触发 queryWfsAtPoint 兜底查 GeoServer。
   poiMarkerLayer = new VectorLayer({
     source: new VectorSource(), visible: true,
-    properties: { layerId: 'poi-marker', label: 'POI交互点' },
-    style: new Style({})   // 🔴 样式交给 GeoServer SLD，此处设为空（透明）
+    properties: { layerId: 'poi-marker', label: 'POI交互点', _isPoiLayer: true },
+    style: new Style({   // 极淡棕色，仅兜底，hover/视觉全交给 poiInteractionLayer
+      image: new Circle({
+        radius: 4, fill: new Fill({ color: 'rgba(120,80,40,0.08)' }),
+        stroke: new Stroke({ color: 'rgba(120,80,40,0.15)', width: 1 })
+      })
+    })
   })
 
   startMarkerLayer = new VectorLayer({ source: new VectorSource(), visible: true, properties: { layerId: 'start-marker', label: '起点Marker' } })
   endMarkerLayer   = new VectorLayer({ source: new VectorSource(), visible: true, properties: { layerId: 'end-marker', label: '终点Marker' } })
+
   routeLayer       = new VectorLayer({ source: new VectorSource(), visible: true, properties: { layerId: 'route', label: '多方案路线' } })
   blockedLayer     = new VectorLayer({ source: new VectorSource(), visible: true, properties: { layerId: 'blocked', label: '封闭路段' } })
   detourLayer      = new VectorLayer({ source: new VectorSource(), visible: true, properties: { layerId: 'detour', label: '绕行路线' } })
@@ -135,23 +158,33 @@ function initMap() {
       poiInteractionLayer, favMarkerLayer, startMarkerLayer, endMarkerLayer
     ],
     controls: [new Zoom(), new ScaleLine({ units: 'metric' })]
-  })
+})
+
+// ========== 🔴 关键：填充 poiMarkerLayer（hitTest 载体） ==========
+  // GeoServer WMS 是图片图层，forEachFeatureAtPixel 无法命中图片
+  // 必须有本地 VectorLayer + Feature 才能实现点 POI → 弹窗
+  // renderPois() 函数已在下方定义，样式设为空（透明），视觉由 GeoServer SLD 控制
+  renderPois(poiMarkerLayer, mockPois)
+  console.log('[MapContainer] ✅ poiMarkerLayer 已注入', mockPois.length, '个 mock POI，hitTest 生效')
 
   registerMapClickHandlers(poiMarkerLayer)
   registerPoiHoverThrottle(poiMarkerLayer)
   if (store.isDebugMode) console.log('[MapContainer] GeoServer WMS 初始化完成')
 }
 
-/** 渲染本地 POI marker（仅 hitTest 载体，样式由 GeoServer SLD 控制） */
+/** 渲染本地 POI marker（WFS 回来后覆盖 mock，避免重复） */
 function renderPois(layer, pois) {
+  layer.getSource().clear()   // ✅ 先清再放，防止 WFS + mock 重复
   const features = pois.map(poi => {
+    if (poi.lon == null || poi.lat == null) return null
     const coordMerc = wgs84ToWebMerc([poi.lon, poi.lat])
     const feature = new Feature({ geometry: new Point(coordMerc) })
     feature.setId(poi.id)
     feature.set('poiData', poi)
     return feature
-  })
+  }).filter(Boolean)
   layer.getSource().addFeatures(features)
+  console.log('[MapContainer] ✅ poiMarkerLayer:', features.length, '个 POI 要素注入完成')
 }
 
 function createPoiStyle(opacity = 1, radius = 9) {
@@ -168,21 +201,32 @@ function hexWithAlpha(hex, alpha) {
   return `rgba(${r},${g},${b},${alpha})`
 }
 
-// 🌟 节流 pointermove → emit poi-hover
+// 🌟 pointermove：cursor 切换 + 内部临时高亮（hover 画、移开消，不留残留）
 let _lastHoverPoiId = null
 let _hoverTimer = null
 function registerPoiHoverThrottle(poiLayer) {
   mapInstance.on('pointermove', evt => {
-    if (_hoverTimer) return  // 节流：100ms 内只触发一次
+    // ✅ 主动拦截：POI 交互层关了就彻底不处理（cursor、hover 高亮全部停）
+    if (!poiLayer?.getVisible()) return
+    if (_hoverTimer) return  // 节流：80ms
     _hoverTimer = setTimeout(() => {
       _hoverTimer = null
       const hit = mapInstance.forEachFeatureAtPixel(evt.pixel, f => f, { layerFilter: l => l === poiLayer })
       const id = hit ? hit.getId() : null
+      mapInstance.getTargetElement().style.cursor = id ? 'pointer' : ''
       if (id !== _lastHoverPoiId) {
         _lastHoverPoiId = id
+        // ✅ 内部直接控制高亮：命中 → 暗红临时圆点突出；移开 → 立即销毁
+        if (id) highlightPoiMarker(id)
+        else resetPoiMarkers()
         emit('poi-hover', id)
       }
     }, 80)
+  })
+  // ✅ pointerleave：鼠标移出地图区域时，强制清高亮（防止边界残留）
+  mapInstance.getTargetElement().addEventListener('pointerleave', () => {
+    if (_lastHoverPoiId) { _lastHoverPoiId = null; resetPoiMarkers() }
+    mapInstance.getTargetElement().style.cursor = ''
   })
 }
 
@@ -199,27 +243,29 @@ function createRemovedPoiStyle() {
 
 function registerMapClickHandlers(poiLayer) {
   mapInstance.on('click', (evt) => {
+    // ✅ 主动拦截：POI 交互层关了就不处理点击
+    if (!poiLayer?.getVisible()) return
     const coordWgs = webMercToWgs84(evt.coordinate)
 
-    // ① 本地交互层 hitTest（mock POI marker）
-    const hitPoi = mapInstance.forEachFeatureAtPixel(evt.pixel, f => f, { layerFilter: l => l === poiLayer })
-    if (hitPoi && currentClickMode.value === 'click-poi') {
-      const poiData = hitPoi.get('poiData')
-      if (poiData) emit('poi-click', poiData)
-      return
-    }
-
-    // ② 拾取模式 → 直接拾取
-    if (currentClickMode.value === 'pick-endpoint') {
-      handleEndpointPick(coordWgs)
-      return
-    }
-
-    // ③ click-poi 模式但本地没命中 → WFS GetFeature 查 GeoServer
+    // 🎯 click-poi 模式：先查本地 hitTest，未命中再查 WFS
     if (currentClickMode.value === 'click-poi') {
+      const hitPoi = mapInstance.forEachFeatureAtPixel(evt.pixel, f => f, { layerFilter: l => l === poiLayer })
+      if (hitPoi) {
+        const poiData = hitPoi.get('poiData')
+        if (poiData) emit('poi-click', poiData)
+        return
+      }
+      // 本地未命中 → 查 GeoServer WFS
       queryWfsAtPoint(coordWgs).then(feat => {
         if (feat) emit('poi-click', feat)
       })
+      return
+    }
+
+    // 📍 pick-endpoint 模式：拾取起终点
+    if (currentClickMode.value === 'pick-endpoint') {
+      handleEndpointPick(coordWgs)
+      return
     }
   })
 }
@@ -394,29 +440,38 @@ function _addInteractionFeature(coordMerc, style, poiId) {
 }
 
 /** 卡片 hover → 地图：指定 POI 放大高亮，其余淡化（全部画在顶层 poiInteractionLayer） */
+/** ✅ 只高亮命中的那个 POI —— 其他完全不动（GeoServer SLD 原样呈现） */
 function highlightPoiMarker(id) {
   if (!id || !poiInteractionLayer) return
   poiInteractionLayer.getSource().clear()
-  _getAllPoiFeatures().forEach(f => {
-    const coord = f.getGeometry().getCoordinates()
-    if (f.getId() === id) {
-      _addInteractionFeature(coord, createPoiStyle(ORIGINAL_POI_OPACITY, HIGHLIGHT_RADIUS), f.getId())
-    } else {
-      _addInteractionFeature(coord, createPoiStyle(DIM_POI_OPACITY, DIM_RADIUS), f.getId())
-    }
-  })
+  const target = _getAllPoiFeatures().find(f => f.getId() === id)
+  if (!target) return
+  const coord = target.getGeometry().getCoordinates()
+  // 暗红大圆 + 白边（比 GeoServer SLD 点位略大，视觉突出但不突兀）
+  const highlightFeat = new Feature({ geometry: new Point(coord) })
+  highlightFeat.setId('__hover_' + id)
+  highlightFeat.setStyle([
+    new Style({ image: new Circle({ radius: 16, fill: new Fill({ color: 'rgba(200,66,56,0.25)' }), stroke: new Stroke({ color: '#c84238', width: 2 }) }), zIndex: 10 }),
+    new Style({ image: new Circle({ radius: 9, fill: new Fill({ color: '#c84238' }), stroke: new Stroke({ color: '#fff', width: 2 }) }), zIndex: 11 })
+  ])
+  poiInteractionLayer.getSource().addFeature(highlightFeat)
 }
-/** 筛选分层淡化：画 ids 内正常、外淡化到顶层 poiInteractionLayer */
+/** 只给选中的叠加金色光晕突出，其余 POI 完全不动（GeoServer SLD 原样呈现） */
 function dimOtherPoiMarkers(ids) {
   if (!poiInteractionLayer) return
   poiInteractionLayer.getSource().clear()
+  if (!ids || ids.length === 0) return
   const set = new Set(ids)
   _getAllPoiFeatures().forEach(f => {
+    if (!set.has(f.getId())) return   // 未选中：跳过，让 GeoServer SLD 原样显示
     const coord = f.getGeometry().getCoordinates()
-    const isShown = set.has(f.getId())
-    _addInteractionFeature(coord,
-      isShown ? createPoiStyle(ORIGINAL_POI_OPACITY) : createPoiStyle(DIM_POI_OPACITY, DIM_RADIUS),
-      f.getId())
+    // 双层金色光晕：外圈虚线扩散 + 内圈实心白边（与 renderFavMarkers 风格统一）
+    const haloFeature = new Feature({ geometry: new Point(coord) })
+    haloFeature.setStyle([
+      new Style({ image: new Circle({ radius: 20, fill: new Fill({ color: 'rgba(241,196,15,0.25)' }), stroke: new Stroke({ color: '#f1c40f', width: 2, lineDash: [4, 3] }) }), zIndex: 5 }),
+      new Style({ image: new Circle({ radius: 14, fill: new Fill({ color: 'transparent' }), stroke: new Stroke({ color: '#f1c40f', width: 3 }) }), zIndex: 6 })
+    ])
+    poiInteractionLayer.getSource().addFeature(haloFeature)
   })
 }
 /** 还原所有 POI：清除顶层交互反馈，让 GeoServer SLD 完整呈现 */
@@ -486,8 +541,51 @@ function clearRouteAndMarkers() {
   poiInteractionLayer?.getSource().clear()
   favMarkerLayer?.getSource().clear()
   startPoint.value = null; endPoint.value = null; activeRouteIdRef = null
+  // multiPickPoints.value = []  // 多点选点功能暂未上线，注释掉
 }
-function setClickMode(mode) { if (['pick-endpoint','click-poi'].includes(mode)) currentClickMode.value = mode }
+/** 单独清一个端点的 marker（start / end），供 PointPlanPage 单点清空 */
+function clearEndpointMarker(which) {
+  if (which === 'start') {
+    startMarkerLayer?.getSource().clear()
+    startPoint.value = null
+  } else if (which === 'end') {
+    endMarkerLayer?.getSource().clear()
+    endPoint.value = null
+  }
+}
+// clearAll 是 clearRouteAndMarkers 的别名（页面统一调 clearAll）
+const clearAll = clearRouteAndMarkers
+
+// ========== 🧭 路线漫游 marker（TripTimeline 驱动） ==========
+function createRoamMarker(lon, lat) {
+  if (!roamMarkerLayer) return
+  const coord = wgs84ToWebMerc([lon, lat])
+  roamMarkerLayer.getSource().clear()
+  roamMarkerFeature = new Feature({ geometry: new Point(coord) })
+  roamMarkerFeature.setStyle([
+    // 光晕（脉冲感）
+    new Style({ image: new Circle({ radius: 18, fill: new Fill({ color: 'rgba(41,128,185,0.25)' }), stroke: new Stroke({ color: '#2980b9', width: 1.5 }) }), zIndex: 8 }),
+    // 实体圆点
+    new Style({ image: new Circle({ radius: 8, fill: new Fill({ color: '#3498db' }), stroke: new Stroke({ color: '#fff', width: 2.5 }) }), zIndex: 9 })
+  ])
+  roamMarkerLayer.getSource().addFeature(roamMarkerFeature)
+}
+function updateRoamMarker(lon, lat) {
+  if (!roamMarkerLayer || !roamMarkerFeature) return
+  const coord = wgs84ToWebMerc([lon, lat])
+  roamMarkerFeature.getGeometry().setCoordinates(coord)
+}
+function clearRoamMarker() {
+  roamMarkerLayer?.getSource().clear()
+  roamMarkerFeature = null
+}
+function setClickMode(mode) {
+  // 🔒 仅两种合法模式：click-poi（点 POI 弹窗）/ pick-endpoint（拾取起终点）
+  // 彻底移除 pick-multi —— 引用未声明变量导致崩溃
+  if (['pick-endpoint', 'click-poi'].includes(mode)) {
+    currentClickMode.value = mode
+  }
+}
 function flyToPoi(lon, lat, targetZoom = 15) {
   if (!mapInstance) return
   // 🔴 zoom 夹在配置的 minZoom/maxZoom 之间
@@ -508,113 +606,43 @@ function panPopupIntoView(lon, lat) {
 /** 复位视图：彻底重置到成都中心 + zoom，清除 fit 残留锁定 */
 function resetView() {
   if (!mapInstance) return
-  // 🔴 用 setView 彻底覆盖任何 fit 残留；center/zoom 全部走配置
-  mapInstance.getView().setView({
-    center: wgs84ToWebMerc(GEOSERVER_CONFIG.CENTER_WGS),
-    zoom: GEOSERVER_CONFIG.DEFAULT_ZOOM,
-    extent: _constrainedExtentMerc,
-    constrainExtent: true
-  })
+  const centerMerc = wgs84ToWebMerc(GEOSERVER_CONFIG.CENTER_WGS)
+  const view = mapInstance.getView()
+  // 🔴 OL View 没有 setView 方法，用 animate + 直接 setCenter/setZoom
+  view.animate({ center: centerMerc, zoom: GEOSERVER_CONFIG.DEFAULT_ZOOM, duration: 300 })
+  view.setCenter(centerMerc)
+  view.setZoom(GEOSERVER_CONFIG.DEFAULT_ZOOM)
   setTimeout(() => { mapInstance?.updateSize(); _clampViewToExtent() }, 50)
 }
 
-/** 按 layerId 设置图层显隐 */
+/** 按 layerId 设置图层显隐 —— 各图层独立控制，互不耦合 */
 function setLayerVisible(layerId, visible) {
   if (!mapInstance) return
   mapInstance.getLayers().forEach(layer => {
     if (layer.get('layerId') === layerId) layer.setVisible(visible)
   })
+  // ✅ 关 POI 交互层时：仅清交互反馈（hover 高亮/弹窗/语音），不动 WMS 景点点位
+  if (layerId === 'poi-marker' && !visible) {
+    resetPoiMarkers()
+    clearBlockedAndDetour()
+  }
 }
 
 defineExpose({
-  // ✅ 直接暴露 mapInstance 给外部（HomePage/PointPlan 图层开关用）
-  get mapInstance() { return mapInstance },
-
-  setClickMode, clearAll: clearRouteAndMarkers, flyToPoi, resetView, setLayerVisible,
-  addRouteOption, removeRouteOption,
-  setActiveRoute,
-  setRouteVisibility, fitAllRoutes,
-  renderRouteGeoJson(gj, mode) { const f = gj.features[0]; addRouteOption({ optionId:'single_temp', mode, color: mode==='metro'?'#e67e22':'#3498db', coordinates: f.geometry.coordinates }); fitAllRoutes() },
-  renderBlockedSegment, renderDetourRoute, clearBlockedAndDetour,
-  highlightRemovedPois, clearRemovedPoiHighlights,
-  panPopupIntoView,
-  // 🌟 景点库联动
-  highlightPoiMarker, dimOtherPoiMarkers, resetPoiMarkers, renderFavMarkers,
-
-  // 📍 外部设置起终点 marker（搜索框 / POI 点击 用）
-  // type: 'start' | 'end'    coord: [lon, lat] WGS84
-  setEndpointMarker(type, lon, lat) {
-    const layer = type === 'start' ? startMarkerLayer : endMarkerLayer
-    const coordMerc = wgs84ToWebMerc([lon, lat])
-    renderEndpointMarker(layer, coordMerc, type)
-  },
-  clearEndpointMarker(type) {
-    const layer = type === 'start' ? startMarkerLayer : endMarkerLayer
-    layer?.getSource()?.clear()
-  },
-
-  // 📍 外部设置起终点 marker（搜索框 / POI 点击 用）
-  // type: 'start' | 'end'    coord: [lon, lat] WGS84
-  setEndpointMarker(type, lon, lat) {
-    const layer = type === 'start' ? startMarkerLayer : endMarkerLayer
-    const coordMerc = wgs84ToWebMerc([lon, lat])
-    renderEndpointMarker(layer, coordMerc, type)
-  },
-  clearEndpointMarker(type) {
-    const layer = type === 'start' ? startMarkerLayer : endMarkerLayer
-    layer?.getSource()?.clear()
-  },
-
-  // 🧭 路线漫游
-  createRoamMarker(lon, lat) {
-    if (!roamMarkerLayer) return
-    const coord = wgs84ToWebMerc([lon, lat])
-    roamMarkerLayer.getSource().clear()
-    roamMarkerFeature = new Feature({ geometry: new Point(coord) })
-    // 双层样式：外圈脉冲 + 内圈实心（模拟小人）
-    roamMarkerFeature.setStyle([
-      new Style({
-        image: new Circle({
-          radius: 14,
-          fill: new Fill({ color: 'rgba(156,56,56,0.25)' }),
-          stroke: new Stroke({ color: '#9c3838', width: 1.5, lineDash: [3,2] })
-        }),
-        zIndex: 6
-      }),
-      new Style({
-        image: new Circle({
-          radius: 7,
-          fill: new Fill({ color: '#9c3838' }),
-          stroke: new Stroke({ color: '#fff', width: 2 })
-        }),
-        zIndex: 7
-      })
-    ])
-    roamMarkerLayer.getSource().addFeature(roamMarkerFeature)
-  },
-  updateRoamMarker(lon, lat) {
-    if (!roamMarkerFeature) return
-    roamMarkerFeature.setGeometry(new Point(wgs84ToWebMerc([lon, lat])))
-  },
-  clearRoamMarker() {
-    roamMarkerLayer?.getSource().clear()
-    roamMarkerFeature = null
-  },
-
-  // 📍 RouteSummary 分段高亮
-  highlightRouteSegment(coords, color = '#f39c12') {
-    if (!routeHighlightLayer || !coords || coords.length < 2) return
-    const coordsMerc = coords.map(c => Array.isArray(c) ? wgs84ToWebMerc(c) : c)
-    routeHighlightLayer.getSource().clear()
-    const f = new Feature({ geometry: new LineString(coordsMerc) })
-    f.setStyle(new Style({
-      stroke: new Stroke({ color, width: 9, lineCap: 'round', lineJoin: 'round' })
-    }))
-    routeHighlightLayer.getSource().addFeature(f)
-  },
-  clearRouteSegmentHighlight() {
-    routeHighlightLayer?.getSource().clear()
-  }
+  resetView,
+  setClickMode,
+  setLayerVisible,
+  // 路线相关
+  addRouteOption, setActiveRoute, fitAllRoutes,
+  // 起终点 / 清空
+  clearRouteAndMarkers, clearAll, clearEndpointMarker,
+  // 封闭道路仿真
+  renderBlockedSegment, clearBlockedAndDetour,
+  // POI 交互反馈层（PoiGallery / TripTimeline / RouteSummary 依赖）
+  flyToPoi, highlightPoiMarker, resetPoiMarkers,
+  dimOtherPoiMarkers, renderFavMarkers,
+  // 漫游 marker（TripTimeline 路线漫游控件驱动）
+  createRoamMarker, updateRoamMarker, clearRoamMarker
 })
 </script>
 

@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿<!--
+﻿<!--
   【页面 1：首页 / 地图总览 · 严格对齐总体设计文档】
   图层（由底至上）：基础底图 → 成都地铁矢量线路 → POI 景点点位 → 动态路网仿真（红色封闭路段）
   交互：POI 点击 → 便利贴弹窗（名称/简介/图片URL/人流指数/停留时长）+ 加入规划
@@ -56,8 +56,9 @@
           </label>
         </div>
 
-        <!-- Tab2：景点库（占位空壳） -->
-        <div v-show="store.currentHomeTab === 'poi'" class="home-tab-body">
+        <!-- Tab2：景点库（PoiGallery 组件：筛选 + 网格卡片 + hover 联动） -->
+        <div v-show="store.currentHomeTab === 'poi'" class="home-tab-body pg-body">
+          <PoiGallery @poi-click="onPoiClick" />
         </div>
 
         <!-- Tab3：宝藏路线 -->
@@ -66,9 +67,10 @@
         </div>
       </div>
 
-      <!-- ② 缩放/复位控件（右上，原生 OpenLayers Zoom 已存在于地图内部；这里只保留复位按钮） -->
+      <!-- ② 缩放/复位控件（右上） -->
       <div class="map-controls">
-        <button class="ctrl-btn" title="复位到成都" @click="resetView">⟳</button>
+        <button class="ctrl-btn" title="🔄 刷新地图数据" @click="handleRefresh">⟳</button>
+        <button class="ctrl-btn" title="🎯 复位到成都" @click="resetView">🎯</button>
       </div>
 
       <!-- ③ 欢迎便利贴（右上，在缩放控件左边） -->
@@ -86,7 +88,14 @@
       <div v-if="showPoiPopup" class="poi-popup sticky-card">
         <button class="popup-close" @click="showPoiPopup=false">✕</button>
         <img v-if="currentPoi?.imageUrl" :src="currentPoi.imageUrl" class="poi-img" />
-        <h3>{{ currentPoi?.name }}</h3>
+        <div class="poi-title-row">
+          <h3>{{ currentPoi?.name }}</h3>
+          <button class="tts-btn" :class="{ speaking: ttsSpeaking }"
+            :title="ttsSpeaking ? '⏹️ 停止播报' : '🔊 朗读景点介绍'"
+            @click="toggleSpeakPoi">
+            {{ ttsSpeaking ? '⏹️' : '🔊' }}
+          </button>
+        </div>
         <p class="poi-desc">{{ currentPoi?.description }}</p>
         <div class="poi-meta">
           <span>👥 人流 {{ currentPoi?.crowdIndex }}/5</span>
@@ -104,9 +113,31 @@ import { ref, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import MapContainer from '@/components/MapContainer.vue'
 import TreasureRoutes from '@/components/TreasureRoutes.vue'
+import PoiGallery from '@/components/PoiGallery.vue'
 import { useGlobalStore } from '@/store'
+import { speak, stopSpeak } from '@/utils/speech'
 
 const router = useRouter()
+
+// ========== TTS 播报 ==========
+const ttsSpeaking = ref(false)
+function toggleSpeakPoi() {
+  if (ttsSpeaking.value) {
+    stopSpeak(); ttsSpeaking.value = false; return
+  }
+  if (!currentPoi.value) return
+  const p = currentPoi.value
+  // ✅ 美化朗读模板：空值自动跳过，绝对不读 null/undefined
+  const parts = [`欢迎来到${p.name}`]
+  const t = p.type?.trim()
+  if (t && !/null|undefined/i.test(t)) parts.push(`这是一处${t}`)
+  const a = p.address?.trim()
+  if (a && !/null|undefined/i.test(a)) parts.push(`地点位于${a}`)
+  parts.push(`建议停留${p.stayDuration || 30}分钟`)
+  const text = parts.join('，') + '。'
+  const r = speak(text, { onEnd: () => ttsSpeaking.value = false }, { profile: 'poi' })
+  if (r.ok) ttsSpeaking.value = true
+}
 
 const store = useGlobalStore()
 const mapRef = ref(null)
@@ -146,10 +177,26 @@ function resetView() {
   mapRef.value?.resetView?.()
 }
 
+// ========== 🔄 刷新：清空状态 + 重置视图 + 关闭弹窗 ==========
+function handleRefresh() {
+  showPoiPopup.value = false
+  currentPoi.value = null
+  store.clearEndpoints?.()
+  store.clearMultiPoi?.()
+  store.setCurrentHomeTab('layer')
+  mapRef.value?.resetView?.()
+  mapRef.value?.clearAll?.()
+}
+
 // ========== 加入规划（设为起点 + 跳转单点规划页） ==========
 function handleJoinPlan() {
   if (!currentPoi.value) return
-  store.setSelectedStart([currentPoi.value.lon, currentPoi.value.lat])
+  // 🔴 传完整 POI 对象 { name, lon, lat }，不是纯数组
+  store.setSelectedStart({
+    name: currentPoi.value.name,
+    lon:  currentPoi.value.lon,
+    lat:  currentPoi.value.lat
+  })
   showPoiPopup.value = false
   router.push({ path: '/point-plan' })
 }
@@ -182,12 +229,13 @@ function handleJoinPlan() {
 
 /* ① Tab 容器 —— 地图左上（替换原 .layer-switch-panel） */
 .home-tab-panel {
-  position:absolute; top:12px; left:12px;
+  position:absolute; top:12px; left:12px; bottom:12px;
   width:210px;
   font-size:12px;
   z-index:5;
   user-select:none;
   padding:0;
+  display:flex; flex-direction:column; min-height:0;
 }
 .home-tab-header {
   display:flex; border-bottom:1px solid var(--color-border); flex-shrink:0;
@@ -204,9 +252,10 @@ function handleJoinPlan() {
   border-bottom-color:var(--color-primary);
   background:var(--color-tab-bg);
 }
-.home-tab-body { padding:12px; }
+.home-tab-body { padding:12px; flex:1; min-height:0; overflow:hidden; display:flex; flex-direction:column; }
 .home-tab-body.tr-body { flex:1; overflow:hidden; display:flex; padding-top:10px; }
 .home-tab-body.tr-body > :deep(.tr-container) { flex:1; min-height:0; }
+.home-tab-body.pg-body > :deep(.poi-gallery) { flex:1; min-height:0; display:flex; flex-direction:column; }
 
 /* Tab1 内部：图层开关（原样式保留，类名不变） */
 .layer-switch-title {
@@ -276,11 +325,25 @@ function handleJoinPlan() {
   width:100%; height:120px; object-fit:cover;
   border-radius:2px; margin-bottom:6px;
 }
-.poi-popup h3 {
-  color:var(--color-primary); font-size:14px; font-weight:700;
+.poi-title-row {
+  display:flex; align-items:center; justify-content:space-between;
   margin:4px 0 6px;
 }
-.poi-desc { font-size:12px; color:#555; line-height:1.6; margin:0 0 8px; }
-.poi-meta { font-size:11px; color:#888; display:flex; gap:12px; margin-bottom:10px; }
-.popup-join { width:100%; padding:8px; }
+.poi-title-row h3 { margin:0; }
+.tts-btn {
+  width:26px; height:26px; border-radius:50%;
+  border:1px solid var(--color-primary, #c44536);
+  background:#fff; cursor:pointer; font-size:12px;
+  display:flex; align-items:center; justify-content:center;
+  transition:all 0.15s;
+}
+.tts-btn:hover { background:var(--color-primary, #c44536); color:#fff; }
+.tts-btn.speaking {
+  background:var(--color-primary, #c44536); color:#fff;
+  animation: tts-breathe 1.4s ease-in-out infinite;
+}
+@keyframes tts-breathe {
+  0%,100% { transform:scale(1); }
+  50%     { transform:scale(1.12); }
+}
 </style>
