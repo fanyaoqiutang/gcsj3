@@ -7,10 +7,13 @@ from back.algorithms.graph_builder import GraphBuilder
 from back.routes.route import route_bp
 from back.routes.poi import poi_bp
 
-logging.basicConfig(level=logging.INFO, format='[%(asctime)s] %(levelname)s %(name)s — %(message)s')
+logging.basicConfig(
+    level=logging.INFO,
+    format='[%(asctime)s] %(levelname)s %(name)s — %(message)s'
+)
 log = logging.getLogger(__name__)
 
-
+# 创建flask实例，cors跨域
 def create_app():
     app = Flask(__name__)
     CORS(app)
@@ -22,9 +25,11 @@ def create_app():
     app.graph = builder.graph
     app.graph_builder = builder
 
+    # 注册蓝图
     app.register_blueprint(route_bp, url_prefix='/api/route')
     app.register_blueprint(poi_bp,  url_prefix='/api/poi')
 
+    # 健康检查接口
     @app.route('/api/health')
     def health():
         return jsonify({
@@ -49,6 +54,7 @@ def create_app():
 
 app = create_app()
 
+# 启动后端服务
 if __name__ == '__main__':
     log.info("启动后端服务 0.0.0.0:%s (debug=%s)", Config.PORT, Config.DEBUG)
     app.run(host='0.0.0.0', port=Config.PORT, debug=Config.DEBUG)
