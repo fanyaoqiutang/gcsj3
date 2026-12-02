@@ -67,6 +67,28 @@ onMounted(async () => {
     setLayerVisible,
     clearRouteAndMarkers,
     setClickMode,
+    // 🆕 端点 marker（语音 plan-route 用）
+    setEndpointMarker(which, lonWgs, latWgs) {
+      const coordMerc = wgs84ToWebMerc([lonWgs, latWgs])
+      const layer = which === 'start' ? startMarkerLayer : endMarkerLayer
+      renderEndpointMarker(layer, coordMerc, which)
+    },
+    // 🆕 把视图 fit 到两个端点中间
+    fitToEndpoints(startWgs, endWgs) {
+      if (!mapInstance) return
+      const s = wgs84ToWebMerc([startWgs.lon, startWgs.lat])
+      const e = wgs84ToWebMerc([endWgs.lon, endWgs.lat])
+      const ext = [Math.min(s[0], e[0]), Math.min(s[1], e[1]), Math.max(s[0], e[0]), Math.max(s[1], e[1])]
+      mapInstance.getView().fit(ext, { padding: [80, 80, 120, 80], maxZoom: 14 })
+    },
+    // 🆕 fit 到多个 POI
+    fitToPoiList(pois) {
+      if (!mapInstance || !pois?.length) return
+      const coords = pois.map(p => wgs84ToWebMerc([p.lon, p.lat]))
+      const xs = coords.map(c => c[0]), ys = coords.map(c => c[1])
+      const ext = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
+      mapInstance.getView().fit(ext, { padding: [80, 80, 120, 80], maxZoom: 15 })
+    },
   }
 })
 onUnmounted(() => {

@@ -100,6 +100,13 @@
       <!-- 设置齿轮按钮 -->
       <button class="asr-gear" :class="{ active: ttsSettingsOpen }" title="朗读设置" @click.stop="ttsSettingsOpen = !ttsSettingsOpen">⚙️</button>
       <div v-if="asrActive && asrLive" class="asr-live">{{ asrLive }}</div>
+
+      <!-- 手动命令输入框（ASR 网络不通降级） -->
+      <div v-if="asrUnavailable" class="asr-fallback">
+        <input v-model="manualCmd" @keydown="onManualCmdKey" placeholder="打开地铁 / 从宽窄到锦里" class="manual-cmd-input" />
+        <button class="manual-cmd-btn" @click="tryManualCommand()">▶</button>
+        <div class="manual-cmd-hint">语音识别网络不通，输入命令回车执行</div>
+      </div>
     </div>
   </div>
 </template>
@@ -107,14 +114,20 @@
 <script setup>
 import { ref, reactive, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useGlobalStore } from '@/store'
+import { useRouter, useRoute } from 'vue-router'
 import { routerProgress as progress } from '@/router'
-import { hasASR, hasTTS, startListen, stopListen, stopSpeak, speak, commandFeedback, getTtsSettings, saveTtsSettings, listVoices } from '@/utils/speech'
+import { hasASR, hasTTS, startListen, stopListen, stopSpeak, speak, getTtsSettings, saveTtsSettings, listVoices } from '@/utils/speech'
+import { parseIntents, initIntentParser } from '@/utils/intentParser'
+import { mockPois } from '@/data/mockPois'
 const store = useGlobalStore()
 
 // ========== ASR 状态 ==========
 const asrActive = ref(false)
 const asrLive   = ref('')
 const asrHidden = computed(() => !hasASR())
+// 👇 ASR 网络不通时降级：显示手动命令输入框
+const asrUnavailable = ref(false)
+const manualCmd      = ref('')
 const asrTip    = computed(() => {
   if (!hasASR()) return null
   return '💡 Chrome 支持语音指令：打开地铁图层 / 清除路线 / 地图复位'
@@ -202,50 +215,175 @@ function onMicDragEnd() {
   _dragStart = null
 }
 function onMicClick() {
-  if (micDragging.value || _dragStart?.moved) return  // 拖动不算点击
+  console.log('[ASR] 👆 按钮被点击, dragging=', micDragging.value, 'moved=', _dragStart?.moved)
+  if (micDragging.value || _dragStart?.moved) {
+    console.warn('[ASR] 🚫 点击被拦截（检测到拖动）')
+    return  // 拖动不算点击
+  }
   toggleListen()
 }
 
 function toggleListen() {
+  console.log('[ASR] 🔄 toggleListen() 被调用, 当前 active=', asrActive.value, ', hasASR=', hasASR())
   if (asrActive.value) {
+    console.log('[ASR] ⏹️ 停止收音')
     stopListen(); asrActive.value = false; asrLive.value = ''
     return
   }
+  console.log('[ASR] 🎙️ 准备启动录音…')
   stopSpeak()  // 互斥：先停 TTS
   const r = startListen({
     onPartial: (t) => { asrLive.value = t },
-    onMatched: (action) => {
+    // 🆕 主回调：任何 final 文本都统一 parseIntents（支持多意图）
+    onFinal: (text) => {
+      console.log('[ASR] 📞 onFinal:', text)
       asrLive.value = ''
-      handleCommand(action)
+      const intents = parseIntents(text)
+      if (intents.length === 0) {
+        speak('抱歉没听懂，试试：地图复位、从宽窄到锦里', {}, { profile: 'feedback' })
+      } else {
+        intents.forEach(i => handleIntent(i))
+      }
       stopListen(); asrActive.value = false
     },
-    onStatus: (msg) => { if (!msg) asrLive.value = '' }
+    onMatched: (action) => { handleCommand(action) },  // 兼容兜底
+    onStatus: (msg) => {
+      console.log('[ASR] 📡 onStatus:', msg)
+      if (msg?.includes('网络')) asrUnavailable.value = true
+      if (!msg) asrLive.value = ''
+    }
   })
-  if (r.ok) asrActive.value = true
-  else {
+  console.log('[ASR] 📣 startListen 返回:', r)
+  if (r.ok) {
+    asrActive.value = true
+    console.log('[ASR] ✅ 录音已启动')
+  } else {
     asrLive.value = ''
-    console.warn('[ASR]', r.reason)
+    console.error('[ASR] ❌ 录音启动失败:', r.reason)
   }
 }
 
 // ========== 指令分发 ==========
+// 图层名：语音指令里的"地铁"对应 MapContainer 里两个 WMS 图层 + 一个交互点
+//   地铁线路  → gs-subway-line
+//   地铁站点  → gs-subway-station
+//   景点点位  → gs-scenic-point
+//   POI交互层 → poi-marker
+const MAP_LAYER = {
+  subwayLine:    'gs-subway-line',
+  subwayStation: 'gs-subway-station',
+  scenicPoint:   'gs-scenic-point',
+  poiMarker:     'poi-marker',
+}
+
+/** 手动输入命令 → parseIntents（和 ASR 统一入口） */
+function tryManualCommand() {
+  const t = manualCmd.value.trim()
+  if (!t) return false
+  console.log('[手动命令] 📥', t)
+  const intents = parseIntents(t)
+  if (intents.length > 0) {
+    intents.forEach(i => handleIntent(i))
+    manualCmd.value = ''
+    return true
+  }
+  speak('抱歉没听懂，试试：打开地铁、从宽窄到锦里', {}, { profile: 'feedback' })
+  return false
+}
+function onManualCmdKey(e) { if (e.key === 'Enter') tryManualCommand() }
+
+/** 🧠 统一意图分发入口（6 种） */
+function handleIntent(r) {
+  if (!r) return speak('抱歉没听懂', {}, { profile: 'feedback' })
+  const { intent, slots } = r
+  console.log('[意图处理] 🎯', intent, slots)
+  const bridge = window.__mapBridge
+  const ok  = (m) => hasTTS() && speak(m, {}, { profile: 'feedback' })
+  const warn= (m) => { console.warn(m); hasTTS() && speak(m, {}, { profile: 'feedback' }) }
+  switch (intent) {
+    case 'layer-control': {
+      if (!bridge) return warn('地图未加载')
+      const all = slots.target === 'all'
+      if (slots.target === 'metro' || all) { bridge.setLayerVisible(MAP_LAYER.subwayLine, slots.action==='on'); bridge.setLayerVisible(MAP_LAYER.subwayStation, slots.action==='on') }
+      if (slots.target === 'poi'   || all) { bridge.setLayerVisible(MAP_LAYER.scenicPoint, slots.action==='on'); bridge.setLayerVisible(MAP_LAYER.poiMarker, slots.action==='on') }
+      ok(`好的，${slots.action==='on'?'打开':'关闭'}${all?'所有图层':slots.target==='metro'?'地铁':'景点'}`)
+      break
+    }
+    case 'map-control': {
+      if (!bridge) return warn('地图未加载')
+      if (slots.action === 'reset')       { bridge.resetView(); ok('好的，地图已复位') }
+      if (slots.action === 'clear-route') { bridge.clearRouteAndMarkers(); ok('好的，路线已清除') }
+      break
+    }
+    case 'travel-mode': {
+      store.setTravelMode?.(slots.mode)
+      window.dispatchEvent(new CustomEvent('intent:travel-mode', { detail: slots.mode }))
+      ok(slots.mode==='metro' ? '好的，切换为地铁加步行模式' : '好的，切换为纯步行模式')
+      break
+    }
+    case 'time-budget': {
+      store.setTimeBudget?.(slots.minutes)
+      window.dispatchEvent(new CustomEvent('intent:time-budget', { detail: { minutes: slots.minutes } }))
+      ok(`好的，设置时长上限 ${slots.minutes} 分钟`)
+      break
+    }
+    case 'plan-route': {
+      store.setSelectedStart(slots.start)
+      store.setSelectedEnd(slots.end)
+      console.log('[意图处理] 📍 起终点:', slots.start.name, '→', slots.end.name)
+      // 🆕 地图联动
+      if (bridge) {
+        bridge.setEndpointMarker('start', slots.start.lon, slots.start.lat)
+        bridge.setEndpointMarker('end',   slots.end.lon,   slots.end.lat)
+        bridge.fitToEndpoints(slots.start, slots.end)
+      }
+      // 🆕 路由跳到单点规划页
+      const router = useRouter(); const route = useRoute()
+      if (route.path !== '/point-plan') {
+        console.log('[意图处理] 🧭 路由跳转 /point-plan')
+        setTimeout(() => router.push({ path: '/point-plan' }), 800)
+      }
+      ok(`好的，起点${slots.start.name}，终点${slots.end.name}`)
+      break
+    }
+    case 'multi-poi': {
+      store.clearMultiPoi()
+      slots.pois.forEach(p => store.addMultiPoi(p))
+      const names = slots.pois.map(p=>p.name).join('、')
+      console.log('[意图处理] 🎯 多景点:', names, slots.ordered?'（按顺序）':'')
+      // 🆕 地图联动
+      if (bridge) bridge.fitToPoiList(slots.pois)
+      // 🆕 路由跳到多景点页
+      const router = useRouter(); const route = useRoute()
+      if (route.path !== '/multi-spot-plan') {
+        console.log('[意图处理] 🧭 路由跳转 /multi-spot-plan')
+        setTimeout(() => router.push({ path: '/multi-spot-plan' }), 800)
+      }
+      ok(`好的，已添加 ${slots.pois.length} 个景点：${names}${slots.ordered?'，已按顺序排列':''}`)
+      break
+    }
+    default: warn('抱歉还不会处理这个指令')
+  }
+}
+
+/** 旧 handleCommand：固定 action 字符串兜底（speech.js matchCommand 匹配到时走） */
 function handleCommand(action) {
-  const fb = commandFeedback(action)
-  // 语音反馈
-  if (hasTTS()) speak(fb, {}, { profile: 'feedback' })
-  // 分发到 store
-  if (action === 'layer:metro:on')  store.setLayerVisible?.('metro', true)
-  if (action === 'layer:metro:off') store.setLayerVisible?.('metro', false)
-  if (action === 'layer:poi:on')    store.setLayerVisible?.('poi', true)
-  if (action === 'layer:poi:off')   store.setLayerVisible?.('poi', false)
-  if (action === 'layer:all:off')   ['metro','poi','walk','subway-line','subway-station'].forEach(l => store.setLayerVisible?.(l, false))
-  if (action === 'route:clear')     store.clearRouteAndMarkers?.()
-  if (action === 'map:reset')       window.__mapBridge?.resetView?.()
+  console.log('[兼容指令] action=', action)
+  const bridge = window.__mapBridge; if (!bridge) return
+  if (action === 'layer:metro:on')  { bridge.setLayerVisible(MAP_LAYER.subwayLine,true);  bridge.setLayerVisible(MAP_LAYER.subwayStation,true);  speak('好的，地铁已打开', {}, { profile: 'feedback' }) }
+  if (action === 'layer:metro:off') { bridge.setLayerVisible(MAP_LAYER.subwayLine,false); bridge.setLayerVisible(MAP_LAYER.subwayStation,false); speak('好的，地铁已关闭', {}, { profile: 'feedback' }) }
+  if (action === 'layer:poi:on')    { bridge.setLayerVisible(MAP_LAYER.scenicPoint,true);   bridge.setLayerVisible(MAP_LAYER.poiMarker,true);      speak('好的，景点已打开', {}, { profile: 'feedback' }) }
+  if (action === 'layer:poi:off')   { bridge.setLayerVisible(MAP_LAYER.scenicPoint,false);  bridge.setLayerVisible(MAP_LAYER.poiMarker,false);     speak('好的，景点已关闭', {}, { profile: 'feedback' }) }
+  if (action === 'layer:all:off')   { Object.values(MAP_LAYER).forEach(id => bridge.setLayerVisible(id,false)); speak('好的，所有图层已关闭', {}, { profile: 'feedback' }) }
+  if (action === 'route:clear')     { bridge.clearRouteAndMarkers(); speak('好的，路线已清除', {}, { profile: 'feedback' }) }
+  if (action === 'map:reset')       { bridge.resetView(); speak('好的，地图已复位', {}, { profile: 'feedback' }) }
 }
 
 // 提供给子组件 MapContainer 注册自己
 onMounted(() => {
   window.__mapBridge = window.__mapBridge || {}
+  initIntentParser(mockPois)
+  console.log('[NLU] ✅ intentParser 初始化完成，POI 数量:', mockPois.length)
 })
 
 // ESC 快捷退出收音
@@ -327,7 +465,7 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey); stopListen(); 
 }
 .page-fade-enter-from {
   opacity: 0;
-  transform: scale(var(--page-transition-scale, 0.96));
+  transform: scale(var(3--page-transition-scale, 0.96));
 }
 .page-fade-leave-to {
   opacity: 0;
@@ -380,12 +518,23 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey); stopListen(); 
 .asr-live {
   background: rgba(255,255,255,0.96);
   border: 1px solid var(--color-primary, #c44536);
-  border-radius: 6px;
-  padding: 6px 12px;
+  border-radius: 6px; padding: 6px 12px;
   font-size: 12px; color: var(--color-text, #333);
   min-width: 140px; max-width: 240px;
   box-shadow: 0 2px 6px rgba(0,0,0,0.1);
 }
+
+/* 手动命令输入框（ASR 降级） */
+.asr-fallback {
+  position: absolute; bottom: 54px; right: 0; width: 280px;
+  background: #fff; border: 1px solid var(--color-primary, #c44536);
+  border-radius: 8px; padding: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.15);
+}
+.manual-cmd-input { width: calc(100% - 40px); padding: 6px 8px; border: 1px solid #ddd; border-radius: 6px 0 0 6px; font-size: 12px; outline: none; margin-left: -1px; }
+.manual-cmd-input:focus { border-color: var(--color-primary, #c44536); }
+.manual-cmd-btn { width: 32px; padding: 6px 0; border: 1px solid var(--color-primary, #c44536); background: var(--color-primary, #c44536); color: #fff; border-radius: 0 6px 6px 0; cursor: pointer; font-size: 14px; }
+.manual-cmd-btn:hover { background: #8b2c20; }
+.manual-cmd-hint { font-size: 10px; color: #c44536; margin-top: 4px; text-align: center; }
 
 /* 齿轮按钮 */
 .asr-gear {
