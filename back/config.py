@@ -14,9 +14,12 @@ class Config:
     # ---------- 图构建模式 ----------
     # True  = 从 PostGIS 读真实路网
     # False = 用内置测试
-    USE_POSTGIS = False
+    USE_POSTGIS = True
 
     # ---------- 路径规划参数 ----------
     WALK_SPEED_MS = 1.2       # 步行速度 m/s
     METRO_SPEED_MS = 22.22    # 地铁速度 m/s（80km/h）
     TRANSFER_TIME_SEC = 300   # 换乘固定代价 5分钟 = 300秒
+
+    # 跑ETL入库 -m back.etl.import_shp
+

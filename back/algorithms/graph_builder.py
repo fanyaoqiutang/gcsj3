@@ -90,7 +90,7 @@ class GraphBuilder:
                 # 3. 地铁线路：按线路顺序把站点串起来
                 #    用 metro_line 的 geom 拆点得到精确顺序
                 cur.execute("""
-                    SELECT gid, line_name,
+                    SELECT gid, name AS line_name,
                            ST_Transform(geom, 4326) AS geom
                     FROM metro_line;
                 """)

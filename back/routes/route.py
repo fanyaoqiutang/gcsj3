@@ -29,7 +29,7 @@ def plan():
     if not origin or not dest:
         return jsonify({"error": "origin 和 destination 必填"}), 400
 
-    result = plan_route(current_app.graph, origin, dest, mode, algo,
+    result = plan_route(current_app.graph_builder, origin, dest, mode, algo,
                         blocked_segment_id=blocked)
 
     if result is None:
@@ -86,7 +86,7 @@ def multi_poi():
         return jsonify({"error": "poiCoords 至少需要 2 个坐标"}), 400
 
     result = plan_multi_poi_route(
-        current_app.graph, coords, mode=mode,
+        current_app.graph_builder, coords, mode=mode,
         preserved_order=preserved, blocked_segment_id=blocked,
     )
 
