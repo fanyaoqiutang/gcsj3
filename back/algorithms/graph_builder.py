@@ -29,12 +29,8 @@ class GraphBuilder:
 
     # ---------- 加载入口 ----------
     def load(self):
-        from back.config import Config
-        self.use_postgis = Config.USE_POSTGIS
-        if self.use_postgis:
-            self._load_from_postgis()
-        else:
-            self._load_test_graph()
+        self.use_postgis = True
+        self._load_from_postgis()
         self._build_node_coords()
         log.info(f"✅ 图加载完成: {self.graph.number_of_nodes()} 节点, {self.graph.number_of_edges()} 边")
 
@@ -177,95 +173,6 @@ class GraphBuilder:
 
         finally:
             conn.close()
-
-    # ---------- 测试小图模式 ----------
-    def _load_test_graph(self):
-        """
-        手写一个成都核心区的模拟路网（10节点 + 2条地铁）
-        节点名用真实地名，坐标用真实位置近似值
-        """
-        import math as _m
-
-        walk_nodes = {
-            '春熙路':   (104.0778, 30.6555),
-            '太古里':   (104.0770, 30.6547),
-            '天府广场': (104.0668, 30.6573),
-            '人民公园': (104.0606, 30.6610),
-            '宽窄巷子': (104.0533, 30.6639),
-            '杜甫草堂': (104.0284, 30.6629),
-            '武侯祠':   (104.0424, 30.6402),
-            '锦里':     (104.0429, 30.6399),
-            '望江楼':   (104.0969, 30.6363),
-            '东客站':   (104.1545, 30.6080),
-        }
-
-        # 地铁站点（独立节点，加 metro_ 前缀避免和 walk 节点对冲突）
-        metro_stations = {
-            'metro_春熙路':   walk_nodes['春熙路'],
-            'metro_天府广场': walk_nodes['天府广场'],
-            'metro_人民公园': walk_nodes['人民公园'],
-            'metro_宽窄巷子': walk_nodes['宽窄巷子'],
-        }
-
-        walk_edges = [
-            ('春熙路', '天府广场'),
-            ('春熙路', '太古里'),
-            ('天府广场', '人民公园'),
-            ('人民公园', '宽窄巷子'),
-            ('宽窄巷子', '杜甫草堂'),
-            ('天府广场', '武侯祠'),
-            ('武侯祠', '锦里'),
-            ('春熙路', '望江楼'),
-            ('望江楼', '东客站'),
-            ('人民公园', '杜甫草堂'),
-            ('太古里', '天府广场'),
-            ('太古里', '人民公园'),
-            ('武侯祠', '望江楼'),
-            ('宽窄巷子', '太古里'),
-        ]
-
-        # 地铁线路（走 metro_ 节点，和 walk 节点完全隔离）
-        metro_edges = [
-            ('metro_春熙路',   'metro_天府广场'),
-            ('metro_天府广场', 'metro_人民公园'),
-            ('metro_人民公园', 'metro_宽窄巷子'),
-        ]
-
-        # 换乘边：步行节点 ↔ 地铁节点，代价 = TRANSFER_TIME_SEC
-        transfer_edges = [
-            ('春熙路',   'metro_春熙路'),
-            ('天府广场', 'metro_天府广场'),
-            ('人民公园', 'metro_人民公园'),
-            ('宽窄巷子', 'metro_宽窄巷子'),
-        ]
-
-        def _dist(a, b):
-            pa = walk_nodes.get(a) or metro_stations[a]
-            pb = walk_nodes.get(b) or metro_stations[b]
-            return _m.hypot((pb[0]-pa[0])*85000, (pb[1]-pa[1])*111000)
-
-        for name, (lon, lat) in walk_nodes.items():
-            self.graph.add_node(name, lon=lon, lat=lat)
-        for name, (lon, lat) in metro_stations.items():
-            self.graph.add_node(name, lon=lon, lat=lat)
-
-        for idx, (a, b) in enumerate(walk_edges):
-            d = _dist(a, b)
-            self.graph.add_edge(a, b, length_m=d, weight=d / 1.2,
-                                mode='walk', edge_id=f'walk_test_{idx}')
-
-        for idx, (a, b) in enumerate(metro_edges):
-            d = _dist(a, b)
-            self.graph.add_edge(a, b, length_m=d, weight=d / 22.22 + 300,
-                                mode='metro', edge_id=f'metro_test_{idx}')
-
-        # 换乘边：距离几乎为 0，代价 = TRANSFER_TIME_SEC
-        for idx, (walk_n, metro_n) in enumerate(transfer_edges):
-            self.graph.add_edge(walk_n, metro_n, length_m=5,
-                                weight=300,
-                                mode='transfer', edge_id=f'transfer_test_{idx}')
-
-        log.info("   测试小图构建完成")
 
     # ---------- 坐标匹配：找最近节点 ----------
     def nearest_node(self, lon, lat):

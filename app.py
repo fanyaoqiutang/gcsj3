@@ -36,7 +36,7 @@ def create_app():
             "status": "ok",
             "nodes": app.graph.number_of_nodes(),
             "edges": app.graph.number_of_edges(),
-            "mode": "postgis" if Config.USE_POSTGIS else "test"
+            "mode": "postgis"
         })
 
     # 错误处理
