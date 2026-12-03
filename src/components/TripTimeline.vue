@@ -130,9 +130,14 @@ const roamState = ref(ROAM_STATE.IDLE)
 const roamIdx = ref(-1)             // 当前到达/停留的节点索引（-1=未开始）
 let _rafId = null                   // rAF id（节流动画）
 let _roamPauseTimer = null          // 节点停留定时器
-let _roamProgress = null            // 段内插值进度对象：{ fromIdx, toIdx, t:0~1, startTime }
-const SPEED_PER_DEG = 0.003         // 速度：每度 0.003 / ms → 约 80ms 走 0.00024°（约 27m）
-const STAY_MS_LONG = 1500           // 非途经点停留
+let _roamProgress = null            // 段内插值进度对象（折线模式下：{fromDist, toDist, startTime, durationMs}）
+// 🆕 沿真实路网折线漫游：等距插值查找表
+let _roamPathLookup = []            // [{dist: 0, lon, lat}, {dist: 50, lon, lat}, ...] 累计距离(米)
+let _roamSpotDistIdx = []           // 每个 spot 在查找表里的锚点索引（匹配 spotList[i] 的最近点）
+let _roamTotalDist = 0              // 整条路线总长度(米)
+const PATH_STEP_METERS = 50         // 折线插值步长：每 50 米一个点（越密越平滑）
+const SEG_ANIM_MS = 12000           // 🆕 每段固定动画 12 秒（不管距离，演示友好）
+const STAY_MS_LONG = 1200           // 非途经点停留
 const STAY_MS_SHORT = 400           // 途经点短停留
 
 // 漫游进度显示文本
@@ -212,9 +217,82 @@ function startRoam() {
   _cancelAllRoamTimers()
   roamIdx.value = -1
   _roamProgress = null
+
+  // 🆕 构建真实路网折线查找表
+  _buildPathLookupFromGeoJson(props.scheme.routeGeoJson)
+  // 🆕 找到每个 spot 在查找表里的锚点
+  _roamSpotDistIdx = list.map(spot => _findNearestLookup(spot.lon, spot.lat))
+
   roamState.value = ROAM_STATE.PLAYING
   props.mapRef?.createRoamMarker?.(list[0].lon, list[0].lat)
   _stepToNextSpot()
+}
+
+// 🆕 从后端 routeGeoJson 构建等距插值查找表
+function _buildPathLookupFromGeoJson(routeGeoJson) {
+  _roamPathLookup = []
+  _roamTotalDist = 0
+  if (!routeGeoJson?.features?.[0]?.geometry?.coordinates) {
+    console.warn('[TripTimeline] routeGeoJson 缺失，fallback 直线模式')
+    return
+  }
+  const coords = routeGeoJson.features[0].geometry.coordinates  // [[lon,lat], ...]
+  // haversineKm 返回 km，转米
+  const haversineM = (a, b) => haversineKm(a, b) * 1000
+
+  // 先在每条原始边上按 PATH_STEP_METERS 插值
+  let cumDist = 0
+  _roamPathLookup.push({ dist: 0, lon: coords[0][0], lat: coords[0][1] })
+  let nextStepDist = PATH_STEP_METERS
+
+  for (let i = 0; i < coords.length - 1; i++) {
+    const a = coords[i], b = coords[i + 1]
+    const segLen = haversineM(a, b)
+    if (segLen < 0.1) continue  // 极短边跳过
+    // 在这条边上插值
+    while (nextStepDist <= cumDist + segLen) {
+      const ratio = (nextStepDist - cumDist) / segLen
+      const lon = a[0] + (b[0] - a[0]) * ratio
+      const lat = a[1] + (b[1] - a[1]) * ratio
+      _roamPathLookup.push({ dist: nextStepDist, lon, lat })
+      nextStepDist += PATH_STEP_METERS
+    }
+    cumDist += segLen
+  }
+  // 终点（确保和 routeGeoJson 末端一致）
+  _roamPathLookup.push({ dist: cumDist, lon: coords[coords.length-1][0], lat: coords[coords.length-1][1] })
+  _roamTotalDist = cumDist
+  // 日志（开发期验证）
+  console.log(`[TripTimeline] 漫游路径: ${coords.length} 原始点 → ${_roamPathLookup.length} 插值点, 总长 ${cumDist.toFixed(0)}m`)
+}
+
+// 🆕 给定经纬度，在查找表里找最近的锚点索引（返回查找表下标）
+function _findNearestLookup(lon, lat) {
+  let bestIdx = 0, bestDist = Infinity
+  for (let i = 0; i < _roamPathLookup.length; i++) {
+    const p = _roamPathLookup[i]
+    const dLat = p.lat - lat, dLon = p.lon - lon
+    const d = Math.sqrt(dLat*dLat + dLon*dLon)
+    if (d < bestDist) { bestDist = d; bestIdx = i }
+  }
+  return bestIdx
+}
+
+// 🆕 根据累计距离（米）在查找表里取坐标（线性插值）
+function _getPointAtDist(targetDist) {
+  if (!_roamPathLookup.length) return null
+  if (targetDist <= 0) return { lon: _roamPathLookup[0].lon, lat: _roamPathLookup[0].lat }
+  if (targetDist >= _roamTotalDist) return _roamPathLookup[_roamPathLookup.length - 1]
+  // 线性扫描找区间（查找表一般几百个点，线性够快；要更优可用二分）
+  for (let i = 0; i < _roamPathLookup.length - 1; i++) {
+    if (_roamPathLookup[i + 1].dist >= targetDist) {
+      const a = _roamPathLookup[i], b = _roamPathLookup[i + 1]
+      const segLen = b.dist - a.dist || 1
+      const t = (targetDist - a.dist) / segLen
+      return { lon: a.lon + (b.lon - a.lon) * t, lat: a.lat + (b.lat - a.lat) * t }
+    }
+  }
+  return _roamPathLookup[_roamPathLookup.length - 1]
 }
 function pauseRoam() {
   roamState.value = ROAM_STATE.PAUSED
@@ -271,30 +349,54 @@ function scheduleNextStepOrDone(delay = 0) {
   }, delay)
 }
 
-// 启动段内插值：从 roamIdx → roamIdx+1
+// 启动段内插值：从 roamIdx → roamIdx+1（沿真实路网折线）
 function _startSegment() {
   const list = props.scheme.spotList
-  const from = list[roamIdx.value]
-  const to = list[roamIdx.value + 1]
-  const dLon = to.lon - from.lon, dLat = to.lat - from.lat
-  const totalDelta = Math.sqrt(dLon*dLon + dLat*dLat) || 0.001
-  const segDurationMs = totalDelta / SPEED_PER_DEG
-  _roamProgress = { fromIdx: roamIdx.value, toIdx: roamIdx.value + 1, startTime: performance.now(), durationMs: segDurationMs }
+  const fromIdx = roamIdx.value
+  const toIdx = roamIdx.value + 1
+  const fromSpot = list[fromIdx], toSpot = list[toIdx]
+
+  const fromDist = _roamPathLookup[_roamSpotDistIdx[fromIdx]]?.dist ?? 0
+  const toDist   = _roamPathLookup[_roamSpotDistIdx[toIdx]]?.dist ?? _roamTotalDist
+
+  _roamProgress = {
+    fromDist, toDist,
+    startTime: performance.now(),
+    durationMs: SEG_ANIM_MS,   // 🆕 固定 12 秒走完一段
+    _fromSpot: fromSpot, _toSpot: toSpot
+  }
   tickRoam()
 }
 
-// rAF 节流的段内插值动画（OpenLayers 内部批渲染，rAF 天然 60fps 节流）
+// rAF 节流的段内插值动画（沿真实路网折线逐帧取点）
 function tickRoam() {
   if (roamState.value !== ROAM_STATE.PLAYING || !_roamProgress) return
-  const list = props.scheme.spotList
-  const { fromIdx, toIdx, startTime, durationMs } = _roamProgress
-  const from = list[fromIdx], to = list[toIdx]
+  const { fromDist, toDist, startTime, durationMs } = _roamProgress
   let t = Math.min(1, (performance.now() - startTime) / durationMs)
-  // 用 easeInOutCubic 让移动更自然
+  // easeInOutCubic：起步慢、中间快、收尾慢（走路自然感）
   t = t < 0.5 ? 4*t*t*t : 1 - Math.pow(-2*t + 2, 3) / 2
-  const lon = from.lon + (to.lon - from.lon) * t
-  const lat = from.lat + (to.lat - from.lat) * t
-  props.mapRef?.updateRoamMarker?.(lon, lat)
+
+  let lon, lat
+  // 🆕 优先沿折线查找表取点；查找表为空 → fallback 直线插值
+  if (_roamPathLookup.length > 1) {
+    const curDist = fromDist + (toDist - fromDist) * t
+    const pt = _getPointAtDist(curDist)
+    if (pt) { lon = pt.lon; lat = pt.lat }
+  }
+  if (lon === undefined) {
+    // 🆕 fallback：直线插值（查找表为空时）
+    const list = props.scheme.spotList
+    const fromIdx = _roamSpotDistIdx.indexOf(fromDist === fromDist ? fromDist : -1)  // 用保存的 spot 索引
+    // 更简单的 fallback：直接用 fromIdx/toIdx（_roamProgress 里存）
+    // 其实 startRoam 里总会填 _roamSpotDistIdx，这里只要 _roamPathLookup 为空就说明 routeGeoJson 缺失
+    // 改一下：_roamProgress 里同时存 fromSpot/toSpot 的经纬度
+    const fs = _roamProgress._fromSpot, ts = _roamProgress._toSpot
+    if (fs && ts) {
+      lon = fs.lon + (ts.lon - fs.lon) * t
+      lat = fs.lat + (ts.lat - fs.lat) * t
+    }
+  }
+  if (lon !== undefined) props.mapRef?.updateRoamMarker?.(lon, lat)
 
   if (t >= 1) {
     _roamProgress = null

@@ -13,19 +13,25 @@
  *   把 fetchWfsScenicPois() 里的 fetch URL 换成后端 REST 接口即可，
  *   消费方代码全部不用动
  */
+import { http } from '@/api/index'
 import { GEOSERVER_CONFIG } from '@/config/geoserver'
 import { mockPois } from '@/data/mockPois'
 
 // ---------- 单例缓存（避免重复请求） ----------
 let _cachedPromise = null
 
-/** 从 GeoServer 拉取全部景点 POI */
+/** 拉取全部景点 POI（主: Flask 后端 → 降级 WFS → 降级 mock） */
 export function fetchScenicPois() {
   if (_cachedPromise) return _cachedPromise
-  _cachedPromise = _fetchWfsScenicPois().catch(err => {
-    console.warn('[scenicPois] WFS 请求失败，降级到 mock 数据：', err?.message)
-    return mockPois   // 兜底
-  })
+  _cachedPromise = _fetchFlaskPois()
+    .catch(err => {
+      console.warn('[scenicPois] Flask /api/poi/list 失败，尝试 GeoServer WFS：', err?.message)
+      return _fetchWfsScenicPois()
+    })
+    .catch(err => {
+      console.warn('[scenicPois] WFS 也失败，降级 mockPois：', err?.message)
+      return mockPois
+    })
   return _cachedPromise
 }
 
@@ -33,6 +39,33 @@ export function fetchScenicPois() {
 export function refreshScenicPois() {
   _cachedPromise = null
   return fetchScenicPois()
+}
+
+// ---------- 🆕 主：Flask 后端 /api/poi/list ----------
+function _fetchFlaskPois() {
+  return http.get('/api/poi/list', { timeout: 5000 })
+    .then(res => {
+      const list = res.data
+      if (!Array.isArray(list) || !list.length) throw new Error('Flask 返回空数组')
+      return list.map(_flaskPoiToProject)
+    })
+}
+
+/** Flask /api/poi 字段 → 项目 POI 标准结构 */
+function _flaskPoiToProject(r, idx) {
+  return {
+    id: r.gid ? `poi_flask_${r.gid}` : `poi_flask_${idx}`,
+    name: r.name || `景点${idx + 1}`,
+    category: _normalizeCategory(r.category),
+    type: r.category || '',
+    address: r.intro || '',
+    stayDuration: Number(r.stay_min || 60),
+    crowdIndex: Math.min(5, Math.max(1, Number(r.flow_index || 3))),
+    lon: Number(r.lon),
+    lat: Number(r.lat),
+    imageUrl: r.image_url || null,
+    description: r.intro || ''
+  }
 }
 
 // ---------- 内部：真实 WFS 请求 ----------

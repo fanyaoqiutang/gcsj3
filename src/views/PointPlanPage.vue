@@ -222,15 +222,55 @@ const kwStart = ref('')
 const kwEnd = ref('')
 const activeField = ref('')  // 'start' | 'end' | ''  — 当前聚焦哪个输入框
 
-// POI 模糊匹配
+// POI 模糊匹配（加相关度排序 + 中文关键词清洗）
 function matchedPois(which) {
-  const kw = (which === 'start' ? kwStart.value : kwEnd.value).trim().toLowerCase()
+  const rawKw = (which === 'start' ? kwStart.value : kwEnd.value).trim()
+  if (!rawKw) return []
+  // 🆕 清洗：去掉常见噪声词 + 提取有效关键词
+  const kw = _cleanKeyword(rawKw)
   if (!kw) return []
-  return allPois.value.filter(p =>
-    p.name.toLowerCase().includes(kw) ||
-    (p.description && p.description.toLowerCase().includes(kw)) ||
-    (p.category && p.category.toLowerCase().includes(kw))
-  )
+  const kwLower = kw.toLowerCase()
+
+  // 🆕 打分排序
+  const scored = []
+  for (const p of allPois.value) {
+    let score = 0
+    const nameL = (p.name || '').toLowerCase()
+    const descL = (p.description || '').toLowerCase()
+    const catL  = (p.category || '').toLowerCase()
+    const typeL = (p.type || '').toLowerCase()
+
+    if (nameL === kwLower)        score += 100  // 精确匹配
+    if (nameL.startsWith(kwLower)) score += 60  // 前缀匹配
+    if (nameL.includes(kwLower))   score += 30  // name 包含
+    if (typeL.includes(kwLower))   score += 20  // type（原始分类）包含
+    if (descL.includes(kwLower))   score += 10  // description 包含
+    if (catL.includes(kwLower))    score += 5   // category（归一化）包含
+
+    if (score > 0) scored.push({ p, score })
+  }
+  // 降序排列，去掉尾部低分
+  scored.sort((a, b) => b.score - a.score)
+  return scored.slice(0, 15).map(s => s.p)  // 最多 15 条
+}
+
+/** 🆕 关键词清洗：去掉地名后缀、标点等噪声 */
+function _cleanKeyword(raw) {
+  if (!raw) return ''
+  // 去掉标点
+  let s = raw.replace(/[\s\/\\\(\)（）\[\]【】,，。.、;:：；!?！？]/g, '')
+  // 去掉常见地名后缀（用户可能只输关键词，但去掉更准）
+  const suffixes = ['博物馆', '景区', '风景区', '公园', '广场', '古镇', '遗址', '馆', '寺', '庙', '祠', '阁', '楼', '堂', '院', '林', '园', '中心', '基地', '街区', '驿站', '故居', '纪念馆', '艺术馆', '动物园', '植物园', '水族馆', '乐园', '游乐场', '度假村', '温泉', '酒店', '客栈', '小吃街', '老街', '古城', '小镇', '乐园', '花园', '山庄']
+  // 保留原词（去掉后缀可能过度），但如果原词太长（>6字），尝试去掉后缀
+  if (s.length > 6) {
+    for (const suf of suffixes) {
+      if (s.endsWith(suf) && s.length > suf.length + 2) {
+        s = s.slice(0, -suf.length)
+        break
+      }
+    }
+  }
+  return s
 }
 
 // 应用选中的 POI 到起终点
@@ -244,6 +284,8 @@ function applyPoi(which, poi) {
   }
   activeField.value = ''
   mapRef.value?.flyToPoi(poi.lon, poi.lat, 16)
+  // 🆕 地图立刻显示端点 marker + POI 名称
+  mapRef.value?.setEndpointMarker?.(which, poi.lon, poi.lat, poi.name)
 }
 
 // 按回车：尝试解析坐标字符串；否则取第一个匹配 POI
@@ -260,6 +302,7 @@ function onEnterSearch(which) {
       else store.setSelectedEnd({ name: '终点', lon, lat })
       activeField.value = ''
       mapRef.value?.flyToPoi(lon, lat, 15)
+      mapRef.value?.setEndpointMarker?.(which, lon, lat, which === 'start' ? '起点' : '终点')
       return
     }
   }
@@ -354,7 +397,7 @@ function setPoiAs(which) {
   showPoiPopup.value = false
 }
 
-// ========== 封闭道路 → MapContainer 渲染红色高亮 ==========
+// ========== 封闭道路 → MapContainer 渲染红色高亮 + 🆕 自动重规划 ==========
 watch(blockedSel, v => {
   v ? store.setBlockedSegment(v) : store.clearBlockedSegment()
   if (v) {
@@ -362,6 +405,10 @@ watch(blockedSel, v => {
     if (seg) mapRef.value?.renderBlockedSegment(seg)
   } else {
     mapRef.value?.clearBlockedAndDetour?.()
+  }
+  // 🆕 如果已有起终点，自动重新规划（绕行效果立刻可见）
+  if (store.hasBothEndpoints()) {
+    handlePlan()
   }
 })
 
@@ -390,11 +437,14 @@ watch(schemeList, list => {
       const gj = scheme.routeGeoJson
       if (!gj?.features?.[0]?.geometry?.coordinates) return
       const coords = gj.features[0].geometry.coordinates
+      // 🆕 单点规划的 segments 是节点级（有 mode='walk'/'metro'/'transfer' + coords），直接传
+      const segList = Array.isArray(scheme.segments) ? scheme.segments : []
       mapRef.value?.addRouteOption?.({
         optionId: scheme.schemeId,
         mode: travelMode.value,
         color: schemeColor(scheme.schemeId),
-        coordinates: coords
+        coordinates: coords,
+        segments: segList  // 🆕 把后端返回的分段传给地图，按段渲染线型
       })
     })
     setTimeout(() => mapRef.value?.fitAllRoutes?.(), 100)

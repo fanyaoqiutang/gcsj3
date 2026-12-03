@@ -29,6 +29,25 @@
       </div>
     </div>
 
+    <!-- 🔹 图例说明（虚线/实线含义） -->
+    <div class="rs-legend">
+      <div class="rs-legend-title">📐 线型含义</div>
+      <div class="rs-legend-items">
+        <div class="rs-legend-item">
+          <span class="rs-legend-line solid walk"></span>
+          <span>🚶 步行路段（实线）</span>
+        </div>
+        <div class="rs-legend-item">
+          <span class="rs-legend-line solid metro"></span>
+          <span>🚇 地铁段（粗线）</span>
+        </div>
+        <div class="rs-legend-item">
+          <span class="rs-legend-line dashed transfer"></span>
+          <span>🔄 步行↔地铁换乘（虚线）</span>
+        </div>
+      </div>
+    </div>
+
     <!-- 🔹 分段节点清单 -->
     <div class="rs-segments-title">🚶 途经路段</div>
     <div class="rs-segments">
@@ -36,24 +55,33 @@
         v-for="seg in segments"
         :key="seg.idx"
         class="rs-seg"
-        :class="{ active: activeSegIdx === seg.idx }"
+        :class="{ active: activeSegIdx === seg.idx,
+                  metro: seg.mode === 'metro',
+                  transfer: seg.mode === 'transfer' }"
         @click="onSegClick(seg)"
         @mouseenter="onSegEnter(seg)"
         @mouseleave="onSegLeave"
       >
-        <div class="rs-seg-from">
-          <span class="rs-seg-dot from">●</span>
-          <span>{{ seg.fromLabel }}</span>
+        <!-- 🆕 换乘段特殊显示 -->
+        <div v-if="seg.mode === 'transfer'" class="rs-seg-transfer">
+          🔄 {{ seg.transferNote || '步行换乘' }}
         </div>
-        <div class="rs-seg-arrow">
-          <span class="rs-seg-dist">📍 {{ seg.distanceKm }}</span>
-          <span class="rs-seg-mode">{{ travelMode === 'metro' ? '🚇 地铁' : '🚶 步行' }}</span>
-          <span class="rs-seg-arrow-head">➤</span>
-        </div>
-        <div class="rs-seg-to">
-          <span class="rs-seg-dot to">●</span>
-          <span>{{ seg.toLabel }}</span>
-        </div>
+        <!-- 普通段 -->
+        <template v-else>
+          <div class="rs-seg-from">
+            <span class="rs-seg-dot from">●</span>
+            <span>{{ seg.fromLabel }}</span>
+          </div>
+          <div class="rs-seg-arrow">
+            <span class="rs-seg-dist">📍 {{ seg.distanceKm }}</span>
+            <span class="rs-seg-mode">{{ seg.mode === 'metro' ? '🚇 地铁' : '🚶 步行' }}</span>
+            <span class="rs-seg-arrow-head">➤</span>
+          </div>
+          <div class="rs-seg-to">
+            <span class="rs-seg-dot to">●</span>
+            <span>{{ seg.toLabel }}</span>
+          </div>
+        </template>
       </div>
 
       <div v-if="!segments.length" class="rs-empty">暂无路线分段～</div>
@@ -101,19 +129,73 @@ function segDistanceKm(c1, c2) {
   return `${km.toFixed(1)}km`
 }
 
+/** 从完整 GeoJSON 按节点对切片 → 给单点规划节点级 segments 补 coords */
+function _buildCoordsForNodeSeg(gi, segFromNode, segToNode, segIdx, segCount) {
+  const gj = props.scheme?.routeGeoJson || props.scheme?.geojson || props.scheme?.routeGeoJSON
+  const allCoords = gi || gj?.features?.[0]?.geometry?.coordinates
+  if (!Array.isArray(allCoords) || allCoords.length < 2) return null
+
+  // 如果后端直接传了 coords（多景点规划），优先用
+  if (Array.isArray(segFromNode)) return segFromNode  // 多景点的 coords 就是完整段
+
+  // 否则（单点规划节点级）：尝试按 node id 匹配 GeoJSON 坐标序列里的首尾
+  // 简化做法：均分整条 GeoJSON coords
+  const N = allCoords.length
+  const a = Math.round((N - 1) * segIdx / segCount)
+  const b = Math.round((N - 1) * (segIdx + 1) / segCount)
+  return allCoords.slice(a, Math.max(a + 2, b + 1))
+}
+
 /** 核心：生成显示用的分段数组 */
 const segments = computed(() => {
   // 🔴 优先读后端 / mock 给的 scheme.segments（真实路网距离时长）
   const backendSegs = props.scheme?.segments
   if (Array.isArray(backendSegs) && backendSegs.length > 0) {
-    return backendSegs.map((s, i) => ({
-      idx: i,
-      coords: s.coords,
-      fromLabel: s.fromLabel,
-      toLabel:   s.toLabel,
-      distanceKm: s.distanceKm || (s.distanceM != null ? fmtSegDist(s.distanceM) : '—'),
-      durationMin: s.durationMin
-    }))
+    const segCount = backendSegs.length
+    return backendSegs.map((s, i) => {
+      // 🆕 兼容两种 segments 格式：
+      //   单点规划 → 节点级 segments（有 .mode='metro'/'walk'/'transfer'，无 .coords）
+      //   多景点   → 景点级 segments（有 .primaryMode='metro'/'walk'，有 .coords）
+      const nodeMode = s.mode               // 节点级 .mode
+      const spotMode = s.primaryMode        // 景点级 .primaryMode
+      const resolvedMode = spotMode || nodeMode || 'walk'
+
+      // 🆕 coords：优先用后端直接给的（多景点），没有就从完整 GeoJSON 切片补上
+      let coords = s.coords
+      if (!Array.isArray(coords) || coords.length === 0) {
+        coords = _buildCoordsForNodeSeg(s.coords, s.from, s.to, i, segCount)
+      }
+
+      // 🆕 fromLabel / toLabel：自动友好化
+      const _friendlyLabel = (raw) => {
+        if (!raw) return ''
+        const isNodeId = /^[a-z]+_[a-f0-9]+$/i.test(raw)
+        if (isNodeId) return ''
+        return raw
+      }
+      const fromLabel = _friendlyLabel(s.fromLabel) || s.fromName || ''
+      const toLabel   = _friendlyLabel(s.toLabel)   || s.toName   || ''
+      const finalFrom = fromLabel || s.fromName || (nodeMode === 'metro' ? '地铁站' : '步行节点')
+      const finalTo   = toLabel   || s.toName   || (nodeMode === 'metro' ? '地铁站' : '步行节点')
+
+      return {
+        idx: i,
+        coords: coords,
+        fromLabel: finalFrom,
+        toLabel:   finalTo,
+        distanceKm: s.distanceKm != null ? s.distanceKm
+          : (s.distance_m != null ? fmtSegDist(s.distance_m)
+          : (s.distanceM != null ? fmtSegDist(s.distanceM) : '—')),
+        distanceM: s.distanceM ?? s.distance_m,
+        durationMin: s.durationMin,
+        mode: resolvedMode,
+        hasMetro: s.hasMetro || nodeMode === 'metro',
+        hasTransfer: s.hasTransfer || nodeMode === 'transfer',
+        transferCount: s.transferCount || 0,
+        nodeSegments: s.nodeSegments || [],
+        transferNote: s.transferNote,
+      }
+    })
   }
 
   // 兜底：从 GeoJSON + spotList 自算（避免后端没给时崩）
@@ -171,26 +253,30 @@ function fmtSegDist(m) {
 // ========== 点击分段 → 地图定位 + 高亮 ==========
 function onSegClick(seg) {
   activeSegIdx.value = seg.idx
-  // 叠加高亮段（加粗橙色覆盖）
+  // 🆕 空值保护：没有 coords 就只锁定样式，不调地图
+  if (!seg?.coords || !Array.isArray(seg.coords) || seg.coords.length < 2) return
+  // 叠加高亮段（MapContainer 已实现 highlightRouteSegment）
   props.mapRef?.highlightRouteSegment?.(seg.coords, props.schemeColor)
   // flyTo 段中点
   const midIdx = Math.floor(seg.coords.length / 2)
   props.mapRef?.flyToPoi?.(seg.coords[midIdx][0], seg.coords[midIdx][1])
 }
 
-// ========== hover 暂不自动高亮（避免干扰），点击才锁定 ==========
+// ========== hover 预览高亮（空值保护，避免 transfer 段崩） ==========
 function onSegEnter(seg) {
-  // 可选：hover 时叠加半透明预览高亮
+  if (!seg?.coords || !Array.isArray(seg.coords) || seg.coords.length < 2) return
   props.mapRef?.highlightRouteSegment?.(seg.coords, props.schemeColor)
 }
 function onSegLeave() {
-  // 如果当前没有锁定的 activeSegIdx（或锁定的不是当前段），清掉
   if (activeSegIdx.value === -1) {
     props.mapRef?.clearRouteSegmentHighlight?.()
   } else {
-    // 保持锁定段的高亮
     const lockedSeg = segments.value.find(s => s.idx === activeSegIdx.value)
-    if (lockedSeg) props.mapRef?.highlightRouteSegment?.(lockedSeg.coords, props.schemeColor)
+    if (lockedSeg?.coords && Array.isArray(lockedSeg.coords) && lockedSeg.coords.length >= 2) {
+      props.mapRef?.highlightRouteSegment?.(lockedSeg.coords, props.schemeColor)
+    } else {
+      props.mapRef?.clearRouteSegmentHighlight?.()
+    }
   }
 }
 
@@ -246,6 +332,36 @@ watch(() => props.scheme?.schemeId, () => {
 }
 
 /* 🔹 分段清单 */
+/* 🆕 图例说明 */
+.rs-legend {
+  margin: 8px 0 12px;
+  padding: 8px 10px;
+  background: linear-gradient(135deg, #fafafa 0%, #f0f0f0 100%);
+  border:1px solid var(--color-border);
+  border-radius: var(--radius-card);
+}
+.rs-legend-title { font-size:11px; font-weight:700; color:#666; margin-bottom:6px; }
+.rs-legend-items { display:flex; flex-direction:column; gap:4px; }
+.rs-legend-item { display:flex; align-items:center; gap:8px; font-size:11px; color:#666; }
+.rs-legend-line {
+  width:30px; height:0; display:inline-block; border-top:2px solid;
+}
+.rs-legend-line.solid.walk    { border-color:#27ae60; border-top-style:solid; }
+.rs-legend-line.solid.metro   { border-color:#3498db; border-top-style:solid; border-top-width:3px; }
+.rs-legend-line.dashed.transfer { border-color:#e67e22; border-top-style:dashed; }
+
+/* 🆕 换乘段（单独卡片） */
+.rs-seg-transfer {
+  padding:8px 10px;
+  background: linear-gradient(135deg, #fff8f0 0%, #ffeed8 100%);
+  border:1px dashed #e67e22;
+  border-radius: var(--radius-card);
+  font-size:12px; font-weight:600; color:#b75900;
+  text-align:center;
+}
+.rs-seg.metro { border-left:3px solid #3498db; background: linear-gradient(135deg, #fff 0%, #eaf4fd 100%); }
+.rs-seg.transfer { background: transparent; border:none; padding:4px 0; }
+
 .rs-segments-title {
   font-size:11px; font-weight:600; color:#666;
   margin-bottom:4px; padding-left:2px;
@@ -291,6 +407,11 @@ watch(() => props.scheme?.schemeId, () => {
 .rs-seg-arrow-head { color: var(--color-primary); font-size:11px; }
 .rs-seg-dist { font-weight:600; color: var(--color-primary); }
 .rs-seg-mode { color:#666; }
+
+/* 🔹 地铁段特殊样式 */
+.rs-seg.metro { border-left: 3px solid #4285F4; background: linear-gradient(90deg, rgba(66,133,244,0.08), transparent); }
+.rs-seg.transfer { border-left: 3px dashed #FF9800; background: linear-gradient(90deg, rgba(255,152,0,0.08), transparent); }
+.rs-seg-transfer { padding: 4px 0; font-size: 12px; color: #FF9800; font-weight: 600; }
 
 /* 🔹 底部 CTA */
 .rs-foot { margin-top:8px; }

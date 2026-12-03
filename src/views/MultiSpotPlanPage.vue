@@ -124,6 +124,17 @@
           :class="{ active: store.currentSchemeId===s.schemeId }"
           @click="store.setCurrentScheme(s.schemeId)"
         >
+          <!-- 🆕 部分失败警告（Tab1 点位列表也显示） -->
+          <div v-if="s.isPartial && s.failedSegments?.length" class="partial-warn">
+            <div class="pw-title">⚠️ 部分路段无路网覆盖</div>
+            <div class="pw-list">
+              <div v-for="(f, fi) in s.failedSegments" :key="fi" class="pw-item">
+                「{{ f.fromName }}」→「{{ f.toName }}」
+              </div>
+            </div>
+            <div class="pw-hint">💡 建议换地铁或去掉这些景点</div>
+          </div>
+
           <div class="scheme-title">
             <span class="scheme-color" :style="{background: schemeColor(s.schemeId)}"></span>
             <strong>{{ s.schemeName }}</strong>
@@ -192,6 +203,17 @@
           :style="{transform: `rotate(${(i-0.5)*1.2}deg)`}"
           @click="store.setCurrentScheme(s.schemeId)"
         >
+          <!-- 🆕 部分失败警告 -->
+          <div v-if="s.isPartial && s.failedSegments?.length" class="partial-warn">
+            <div class="pw-title">⚠️ 该方案部分路段无路网覆盖</div>
+            <div class="pw-list">
+              <div v-for="(f, fi) in s.failedSegments" :key="fi" class="pw-item">
+                「{{ f.fromName }}」→「{{ f.toName }}」
+              </div>
+            </div>
+            <div class="pw-hint">💡 建议换地铁模式或去掉这些景点</div>
+          </div>
+
           <h4>{{ s.schemeName }}</h4>
           <div class="journal-meta">
             📏 {{ s.totalDistance }} · ⏱️ {{ s.totalTravelTime }}
@@ -318,13 +340,35 @@ function toggleSpeakPoi() {
 // 🔍 POI 搜索
 const poiKeyword = ref('')
 const filteredPois = computed(() => {
-  const kw = poiKeyword.value.trim().toLowerCase()
+  const rawKw = poiKeyword.value.trim()
+  if (!rawKw) return availablePois.value
+  // 🆕 关键词清洗
+  let kw = rawKw.replace(/[\s\/\\\(\)（）\[\]【】,，。.、;:：；!?！？]/g, '')
+  const suffixes = ['博物馆', '景区', '风景区', '公园', '广场', '古镇', '遗址', '纪念馆', '艺术馆', '乐园', '花园', '山庄', '度假', '中心', '基地', '街区', '驿站', '故居']
+  if (kw.length > 6) {
+    for (const suf of suffixes) {
+      if (kw.endsWith(suf) && kw.length > suf.length + 2) { kw = kw.slice(0, -suf.length); break }
+    }
+  }
   if (!kw) return availablePois.value
-  return availablePois.value.filter(p =>
-    p.name.toLowerCase().includes(kw) ||
-    (p.description && p.description.toLowerCase().includes(kw)) ||
-    (p.category && p.category.toLowerCase().includes(kw))
-  )
+  const kwLower = kw.toLowerCase()
+
+  // 🆕 打分排序
+  const scored = []
+  for (const p of availablePois.value) {
+    let score = 0
+    const nameL = (p.name || '').toLowerCase()
+    const descL = (p.description || '').toLowerCase()
+    const typeL = (p.type || '').toLowerCase()
+    if (nameL === kwLower)        score += 100
+    if (nameL.startsWith(kwLower)) score += 60
+    if (nameL.includes(kwLower))   score += 30
+    if (typeL.includes(kwLower))   score += 20
+    if (descL.includes(kwLower))   score += 10
+    if (score > 0) scored.push({ p, score })
+  }
+  scored.sort((a, b) => b.score - a.score)
+  return scored.slice(0, 20).map(s => s.p)
 })
 
 // 当前选中的方案（给时间轴组件用）
@@ -352,24 +396,63 @@ watch(() => store.currentSchemeId, id => {
 // ========== 规划完成 → MapContainer 多方案分色渲染 ==========
 watch(schemeList, list => {
   try {
-    // 空数组：清干净所有路线 + 漫游状态
+    // 空数组：清干净所有路线 + marker + 漫游状态
     if (!list.length) {
       mapRef.value?.clearAll?.()
+      mapRef.value?.clearPlanPoiMarkers?.()
       store.clearCurrentScheme()
       return
     }
     // 正常：先清空旧路线，再逐条渲染
     if (!store.currentSchemeId) store.setCurrentScheme(list[0].schemeId)
     mapRef.value?.clearAll?.()
+    // 🆕 渲染编号 waypoint marker（根据实际规划出的顺序）
+    const firstScheme = list[0]
+    const orderedSpots = firstScheme.spotList?.map((s, i) => ({
+      name: s.name || store.multiPoiList[i]?.name || `点${i+1}`,
+      lon: s.lon,
+      lat: s.lat
+    })) || store.multiPoiList.map((p, i) => ({ name: p.name || `点${i+1}`, lon: p.lon, lat: p.lat }))
+    mapRef.value?.renderPlanPoiMarkers?.(orderedSpots)
+    // 🆕 如果只有 2 个点，也渲染成起终点样式（A/B）
+    if (orderedSpots.length === 2) {
+      mapRef.value?.setEndpointMarker?.('start', orderedSpots[0].lon, orderedSpots[0].lat, orderedSpots[0].name)
+      mapRef.value?.setEndpointMarker?.('end', orderedSpots[1].lon, orderedSpots[1].lat, orderedSpots[1].name)
+      mapRef.value?.clearPlanPoiMarkers?.()
+    }
     list.forEach(scheme => {
       const gj = scheme.routeGeoJson
       if (!gj?.features?.[0]?.geometry?.coordinates) return
       const coords = gj.features[0].geometry.coordinates
+      // 🆕 多景点 segments 是景点级，每个里面有 nodeSegments（节点级，有 mode+coords）
+      // 把所有节点级 segments 展平，让地图能按 walk/metro/transfer 分段渲染
+      const nodeSegs = []
+      if (Array.isArray(scheme.segments)) {
+        scheme.segments.forEach(spotSeg => {
+          const nested = spotSeg.nodeSegments
+          if (Array.isArray(nested) && nested.length > 0) {
+            // 优先用后端嵌套的节点级 seg（最精细，有准确的 mode）
+            nested.forEach(ns => nodeSegs.push({
+              mode: ns.mode, coords: ns.coords,
+              fromName: ns.fromName, toName: ns.toName
+            }))
+          } else if (Array.isArray(spotSeg.coords) && spotSeg.coords.length >= 2) {
+            // 没嵌套就用景点级 seg 自己的 coords 和 primaryMode
+            nodeSegs.push({
+              mode: spotSeg.primaryMode || spotSeg.mode || 'walk',
+              coords: spotSeg.coords,
+              fromName: spotSeg.fromName || spotSeg.fromLabel,
+              toName: spotSeg.toName || spotSeg.toLabel
+            })
+          }
+        })
+      }
       mapRef.value?.addRouteOption?.({
         optionId: scheme.schemeId,
         mode: travelMode.value,
         color: schemeColor(scheme.schemeId),
-        coordinates: coords
+        coordinates: coords,
+        segments: nodeSegs  // 🆕 展平后的节点级分段，按段渲染线型
       })
     })
     setTimeout(() => mapRef.value?.fitAllRoutes?.(), 100)
@@ -395,7 +478,8 @@ async function handlePlan() {
   try {
     const res = await routeApi.planMultiPoiRoute({
       poiCoords: store.getMultiPoiCoords(),
-      poiFullList: store.multiPoiList,   // 🔴 完整 POI 列表（含 name），让 mock 能填真实景点名
+      poiNames:  store.multiPoiList.map(p => p.name || ''),  // 🆕 传 POI 名字
+      poiFullList: store.multiPoiList,
       mode: travelMode.value,
       blockedSegmentId: blockedSel.value || null,
       preservedOrder: sortMode.value === 'manual'
@@ -431,7 +515,8 @@ async function regenerateManual() {
     const coords = currentScheme.value.spotList.map(s => [s.lon, s.lat])
     const res = await routeApi.planMultiPoiRoute({
       poiCoords: coords,
-      poiFullList: currentScheme.value.spotList,   // 🔴 直接用当前方案的 spotList（已带 name）
+      poiNames:  currentScheme.value.spotList.map(s => s.name || ''),  // 🆕 传 POI 名字
+      poiFullList: currentScheme.value.spotList,
       mode: travelMode.value,
       blockedSegmentId: blockedSel.value || null,
       preservedOrder: true

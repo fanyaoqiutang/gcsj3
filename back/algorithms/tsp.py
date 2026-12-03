@@ -138,6 +138,14 @@ def farthest_insertion(dist, start_idx=0):
     if start_idx in order and order[0] != start_idx:
         order = order[order.index(start_idx):] + order[:order.index(start_idx)]
 
+    # 🆕 兜底：确保所有 POI 都出现在 order 里（nearest_neighbor 已有，farthest_insertion 漏了）
+    all_indices = set(range(n))
+    visited_in_order = set(order)
+    leftovers = sorted(all_indices - visited_in_order)
+    if leftovers:
+        print(f'[TSP farthest-insertion] 兜底补齐孤立点: {leftovers}')
+        order.extend(leftovers)
+
     # 算总距离
     total = sum(
         (dist[order[i]][order[i + 1]] or 0)

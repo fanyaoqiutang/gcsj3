@@ -44,15 +44,19 @@ class GraphBuilder:
         try:
             with conn.cursor() as cur:
                 # 1. 读步行路网边
+                # 🆕 修 bug：WHERE blocked = FALSE 会跳过 blocked=NULL 的边！
+                #    NULL = FALSE 在 SQL 里结果是 NULL（非 TRUE）→ 所有 NULL 边被跳过
                 cur.execute("""
                     SELECT gid, node_from, node_to,
                            ST_Length(ST_Transform(geom, 4326)::geography) AS length_m,
                            ST_X(ST_StartPoint(geom)) AS x1, ST_Y(ST_StartPoint(geom)) AS y1,
                            ST_X(ST_EndPoint(geom))   AS x2, ST_Y(ST_EndPoint(geom))   AS y2
                     FROM walk_edge
-                    WHERE blocked = FALSE;
+                    WHERE blocked IS DISTINCT FROM TRUE;
                 """)
+                walk_edge_count = 0
                 for row in cur.fetchall():
+                    walk_edge_count += 1
                     n1, n2 = str(row['node_from']), str(row['node_to'])
                     length = float(row['length_m'] or 0)
                     if length <= 0:
@@ -64,7 +68,21 @@ class GraphBuilder:
                                         mode='walk', edge_id=f"walk_{row['gid']}")
 
                 walk_node_ids = set(self.graph.nodes())
-                log.info(f"   walk_edge 加载完毕 ({len(walk_node_ids)} 个 walk 节点)")
+                # 🆕 连通性检查
+                try:
+                    largest_cc = max(nx.connected_components(self.graph), key=len)
+                    connected_nodes = len(largest_cc)
+                    isolated = len(walk_node_ids) - connected_nodes
+                    log.info(f"   walk_edge 加载: {walk_edge_count} 条边, {len(walk_node_ids)} 节点, "
+                             f"最大连通分量 {connected_nodes} 节点, 孤立 {isolated} 个")
+                    # 孤立节点清理
+                    if isolated > 0:
+                        for nid in list(walk_node_ids):
+                            if nid not in largest_cc:
+                                self.graph.remove_node(nid)
+                        log.info(f"   🗑️ 已清理 {isolated} 个孤立 walk 节点")
+                except Exception as e:
+                    log.warning(f"   连通性检查跳过: {e}")
 
                 # 2. 读地铁站点
                 cur.execute("""
@@ -134,14 +152,17 @@ class GraphBuilder:
                 log.info(f"   metro_line 连边完毕 ({metro_edge_count} 条 metro 边)")
 
                 # 4. 换乘边：每个 metro 站点 ↔ 图里半径内最近的 walk 节点
-                transfer_threshold_m = 500   # 地铁站点 500m 内的 walk 节点算换乘点
-                transfer_max_links = 3       # 每个地铁站点最多连几个 walk 节点
+                transfer_threshold_m = 1500   # 🆕 从 500m 放宽到 1500m
+                transfer_max_links = 5       # 🆕 从 3 增到 5，覆盖更多 POI
 
-                # 预先把 walk 节点坐标取出来遍历更快
-                walk_node_list = [(nid,
-                                   self.graph.nodes[nid].get('lon', 0),
-                                   self.graph.nodes[nid].get('lat', 0))
-                                  for nid in walk_node_ids]
+                # 🆕 从 graph.nodes() 重新取 walk 节点（孤立清理后 walk_node_ids 已过时）
+                walk_node_list = [
+                    (nid,
+                     self.graph.nodes[nid].get('lon', 0),
+                     self.graph.nodes[nid].get('lat', 0))
+                    for nid in self.graph.nodes()
+                    if not str(nid).startswith('metro_')  # 过滤掉 metro 节点
+                ]
 
                 transfer_count = 0
                 for s in stations:
@@ -175,9 +196,16 @@ class GraphBuilder:
             conn.close()
 
     # ---------- 坐标匹配：找最近节点 ----------
-    def nearest_node(self, lon, lat):
-        """给定经纬度，返回图中最近节点的 node_id（优先非 metro_ 前缀的步行节点）"""
+    def nearest_node(self, lon, lat, mode='walk'):
+        """给定经纬度，返回图中最近节点的 node_id
+           mode 参数影响优先级：
+             - mode='metro' → 优先 metro 节点（3km 内），再回退 walk
+             - mode='walk'   → 优先 walk 节点（2km 内），再回退 metro
+             - 兜底返回最近的任意节点
+        """
         import math as _m
+        WALK_THRESHOLD_M = 2000
+        METRO_THRESHOLD_M = 3000
         best, best_d = None, float('inf')
         best_metro, best_metro_d = None, float('inf')
         for nid, (nx, ny) in self.node_coords.items():
@@ -188,9 +216,17 @@ class GraphBuilder:
             else:
                 if d < best_d:
                     best_d, best = d, nid
-        # 优先步行节点；如果最近步行节点 > 50m，再考虑 metro 节点
-        if best is not None and best_d <= 50:
-            return best
+        # 🆕 根据 mode 决定优先哪种
+        if mode == 'metro':
+            if best_metro is not None and best_metro_d <= METRO_THRESHOLD_M:
+                return best_metro
+            if best is not None and best_d <= WALK_THRESHOLD_M:
+                return best
+        else:
+            if best is not None and best_d <= WALK_THRESHOLD_M:
+                return best
+            if best_metro is not None and best_metro_d <= WALK_THRESHOLD_M:
+                return best_metro
         return best or best_metro
 
     def _build_node_coords(self):

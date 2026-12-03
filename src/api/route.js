@@ -86,6 +86,8 @@ function adaptMultiPoiResponse(data, poiFullList = []) {
         routeGeoJson:     s.geojson,
         pathPoints:       coords,
         segments:         s.segments || [],
+        isPartial:        !!s.isPartial,             // 🆕 部分路段无路网
+        failedSegments:   s.failedSegments || [],     // 🆕 哪些段失败了
         algorithmName:    s.tsp_algorithm || s.algorithmName || 'astar',
         backendCalcMs:    s.backend_calc_ms ?? s.backendCalcMs,
         expandNodeCount:  null,
@@ -140,6 +142,7 @@ export const routeApi = {
     }
     const body = {
       poiCoords: params.poiCoords,
+      poiNames:  params.poiNames || [],  // 🆕 传 POI 名字给后端
       mode: params.mode || 'walk',
       preservedOrder: params.preservedOrder || false,
       blockedSegmentId: params.blockedSegmentId || null,

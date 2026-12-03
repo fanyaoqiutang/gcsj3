@@ -90,7 +90,7 @@
               <td>{{ s.totalTravelTime }}</td>
               <td>{{ s.transferCount }}</td>
               <td class="perf-cell">{{ s.backendCalcMs }} ms</td>
-              <td class="perf-cell">{{ s.expandNodeCount.toLocaleString() }}</td>
+              <td class="perf-cell">{{ s.expandNodeCount?.toLocaleString() ?? '—' }}</td>
               <td class="perf-compare">
                 <span v-if="s.algorithmName==='A*'" class="badge astar">⚡ A* 更优</span>
                 <span v-else class="badge dijk">🔵 Dijkstra 基准</span>

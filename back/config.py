@@ -10,7 +10,7 @@ class Config:
     DB_PORT = 5432
     DB_NAME = "chengdu_gis"
     DB_USER = "postgres"
-    DB_PASS = "654321"
+    DB_PASS = "1234"
 
     # ---------- 路径规划参数 ----------
     WALK_SPEED_MS = 1.2

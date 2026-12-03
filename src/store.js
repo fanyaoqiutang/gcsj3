@@ -11,6 +11,7 @@
 import { defineStore } from 'pinia'
 import { ref, watch } from 'vue'
 import { mockBlockedSegments } from '@/data/mockDetour'
+import { routeApi } from '@/api/route'
 
 const LS_KEYS = {
   DEBUG:  'travelmap:isDebugMode',
@@ -38,6 +39,20 @@ export const useGlobalStore = defineStore('global', () => {
   // ---------- 动态路网仿真 ----------
   const blockedSegmentId = ref(null) // 当前选中的封闭道路ID
   const blockedSegments  = ref(mockBlockedSegments) // 可选封闭路段字典
+
+  // 🆕 初始化时从后端拉真实封闭路段，失败降级 mock
+  async function initBlockedSegments() {
+    try {
+      const real = await routeApi.getBlockedSegments()
+      if (Array.isArray(real) && real.length > 0) {
+        blockedSegments.value = real
+      }
+    } catch (e) {
+      console.warn('[store] blocked-segments 接口失败，用 mock 数据:', e)
+    }
+  }
+  // 立刻初始化（不阻塞 UI）
+  initBlockedSegments()
 
   // ---------- 方案切换 ----------
   const currentSchemeId = ref(null) // 当前高亮方案（用于地图图层/列表/预览同步）

@@ -6,6 +6,44 @@ from back.algorithms.dijkstra import shortest_path_dijkstra
 from back.algorithms.astar import shortest_path_astar
 
 
+# ---------- 辅助：节点名解析 ----------
+def _resolve_node_names(graph, path_node_ids):
+    """
+    把路径上的 node_id 解析成可读名字
+    metro_123 → 从 metro_station 表拿站名
+    普通 walk 节点 → 保持 node_id（或从 walk_node 表拿名字，如果有）
+    """
+    names = {}
+    metro_gids = set()
+    for nid in path_node_ids:
+        names[nid] = nid  # 默认用 node_id
+        if nid.startswith('metro_'):
+            try:
+                metro_gids.add(int(nid.split('_', 1)[1]))
+            except (ValueError, IndexError):
+                pass
+
+    if metro_gids:
+        try:
+            from back.db.connection import get_connection
+            conn = get_connection()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT gid, name FROM metro_station WHERE gid = ANY(%s)",
+                        (list(metro_gids),)
+                    )
+                    for row in cur.fetchall():
+                        node_id = f"metro_{row['gid']}"
+                        names[node_id] = row['name']
+            finally:
+                conn.close()
+        except Exception:
+            pass  # PostGIS 不可用时静默跳过
+
+    return names
+
+
 def plan_route(graph, origin_xy, dest_xy, mode='walk', algorithm='astar',
                blocked_segment_id=None):
     """
@@ -20,19 +58,38 @@ def plan_route(graph, origin_xy, dest_xy, mode='walk', algorithm='astar',
     g = graph.graph
     t0 = time.perf_counter()
 
-    # 1. 坐标匹配
-    start = graph.nearest_node(origin_xy[0], origin_xy[1])
-    end   = graph.nearest_node(dest_xy[0], dest_xy[1])
+    # 1. 坐标匹配（🆕 metro 模式优先 metro 节点）
+    start = graph.nearest_node(origin_xy[0], origin_xy[1], mode=mode)
+    end   = graph.nearest_node(dest_xy[0], dest_xy[1],   mode=mode)
     if start is None or end is None:
+        print(f'[plan_route] ❌ nearest_node 返回 None (mode={mode})')
         return None
+    print(f'[plan_route] mode={mode}, start={start}, end={end}, '
+          f'start_metro={str(start).startswith("metro_")}, '
+          f'end_metro={str(end).startswith("metro_")}')
 
     # 2. 封闭路段绕行：临时删边
     removed_edges = []  # 保存被删的边，跑完后还原
     if blocked_segment_id:
+        # 🔴 两种匹配模式：
+        #   walk_57          → 精确匹配一条 walk_edge
+        #   metro_line_3     → 前缀匹配，屏蔽 metro_3_* 整条地铁线
+        prefix_match = None
+        if blocked_segment_id.startswith('metro_line_'):
+            line_gid = blocked_segment_id.replace('metro_line_', '')
+            prefix_match = f'metro_{line_gid}_'
+
         for u, v, attrs in list(g.edges(data=True)):
-            if attrs.get('edge_id') == blocked_segment_id:
+            eid = attrs.get('edge_id', '')
+            if eid == blocked_segment_id:          # 精确匹配 walk_edge
                 removed_edges.append((u, v, attrs))
                 g.remove_edge(u, v)
+            elif prefix_match and eid.startswith(prefix_match):  # 前缀匹配地铁线
+                removed_edges.append((u, v, attrs))
+                g.remove_edge(u, v)
+
+        if removed_edges:
+            print(f'[plan_route] 🚧 封闭屏蔽 {len(removed_edges)} 条边: {blocked_segment_id}')
 
     # 3. mode 严格过滤：walk 模式屏蔽 metro/transfer 边
     allowed_modes = _allowed_edge_modes(mode)
@@ -42,12 +99,39 @@ def plan_route(graph, origin_xy, dest_xy, mode='walk', algorithm='astar',
             filtered_edges.append((u, v, attrs))
             g.remove_edge(u, v)
 
-    # 4. 选算法求解
+    # 4. 选算法求解 + 还边（try/finally 保证无论成功失败都还原）
     try:
         if algorithm == 'dijkstra':
             path, cost_sec, length_m = shortest_path_dijkstra(g, start, end)
         else:
             path, cost_sec, length_m = shortest_path_astar(g, start, end)
+
+        # 🆕 调试：不可达时打印连通性分析
+        if path is None:
+            import networkx as _nx
+            # 去掉 mode 限制后再查（看看是不是 mode 过滤导致不可达）
+            if filtered_edges:
+                # 暂时还原所有边再测
+                for u, v, attrs in filtered_edges:
+                    g.add_edge(u, v, **attrs)
+                try:
+                    full_path = _nx.shortest_path(g, start, end, weight='weight')
+                    print(f'[plan_route] 🔍 mode={mode} 下不可达，但去掉 mode 限制后可达！'
+                          f'→ 原因可能是起点/终点是 walk 节点但中间必须走 metro，或反之')
+                except _nx.NetworkXNoPath:
+                    print(f'[plan_route] 🔍 即使去掉所有限制，{start}→{end} 仍不可达！'
+                          f'→ 这是真的路网断了（不同连通分量）')
+                finally:
+                    # 恢复过滤状态
+                    for u, v, attrs in filtered_edges:
+                        if g.has_edge(u, v):
+                            g.remove_edge(u, v)
+            else:
+                print(f'[plan_route] 🔍 {start}→{end} 不可达（模式过滤后仍不可达）')
+
+    except Exception as e:
+        print(f'[plan_route] ❌ 算法异常: {e}')
+        raise
     finally:
         # 5. 还边（无论成功与否）
         for u, v, attrs in filtered_edges:
@@ -55,25 +139,48 @@ def plan_route(graph, origin_xy, dest_xy, mode='walk', algorithm='astar',
         for u, v, attrs in removed_edges:
             g.add_edge(u, v, **attrs)
 
-    if path is None:
-        return None
-
-    # 5. 组装轨迹 GeoJSON coords
+    # 5. 组装轨迹 GeoJSON coords + 节点名
+    node_names = _resolve_node_names(g, path)
     coords = [[g.nodes[n]['lon'], g.nodes[n]['lat']] for n in path]
 
-    # 6. 组装 segments
+    # 6. 组装 segments（带节点名 + 换乘标注 + 段轨迹）
     segments = []
     for i in range(len(path) - 1):
         u, v = path[i], path[i + 1]
         edge = g[u][v]
-        segments.append({
-            "mode": edge.get('mode', 'walk'),
+        mode = edge.get('mode', 'walk')
+        # 🆕 补每段的坐标轨迹：从整条 geometry 切片（至少两点）
+        seg_coords = [coords[i], coords[i + 1]]
+        seg = {
+            "mode": mode,
             "from": u, "to": v,
+            "fromName": node_names.get(u, u),  # 🆕 节点可读名
+            "toName":   node_names.get(v, v),
             "distance_m": round(edge.get('length_m', 0), 1),
             "time_sec":   round(edge.get('weight', 0), 1),
-        })
+            "coords":     seg_coords,  # 🆕 每段自己的坐标序列
+        }
+        # 🆕 transfer 段标注换乘提示
+        if mode == 'transfer':
+            if u.startswith('metro_'):
+                seg['transferNote'] = f"🚇 从 {node_names.get(u, '地铁')} 出站步行"
+            elif v.startswith('metro_'):
+                seg['transferNote'] = f"🚶 步行到 {node_names.get(v, '地铁')} 进站"
+        elif mode == 'metro':
+            seg['transferNote'] = f"🚇 {node_names.get(u,'')} → {node_names.get(v,'')}"
+        segments.append(seg)
 
-    # 7. 换乘次数 = 相邻段 mode 切换次数（跳过 transfer，只计 walk ↔ metro）
+    # 7. 🆕 调试日志：打印 segment 明细
+    mode_counter = {}
+    for s in segments:
+        m = s['mode']
+        mode_counter[m] = mode_counter.get(m, 0) + 1
+    print(f'[plan_route] ✅ path {start}→{end} ({mode})')
+    print(f'[plan_route]    📊 segments: {mode_counter}')
+    for i, s in enumerate(segments):
+        print(f'[plan_route]    [{i}] {s["mode"]:8s} {s["fromName"]} → {s["toName"]} ({s["distance_m"]:.0f}m)')
+
+    # 8. 换乘次数 = 相邻段 mode 切换次数（跳过 transfer，只计 walk ↔ metro）
     transit_count = 0
     prev_mode = None
     for s in segments:
@@ -104,11 +211,12 @@ def plan_route(graph, origin_xy, dest_xy, mode='walk', algorithm='astar',
 
 
 def plan_multi_poi_route(graph, poi_coords, mode='walk', preserved_order=False,
-                          blocked_segment_id=None):
+                          blocked_segment_id=None, poi_names=None):
     """
     多景点游览路线规划
       preserved_order=False → TSP 启发式自动排序（最近邻 + 最远插入 → 两个方案）
       preserved_order=True  → 按用户传入顺序逐段规划拼接成完整路线
+    poi_names: 可选，每个 POI 对应的名字列表（和 poi_coords 等长）
     返回 { schemeList: [ {...}, ... ] }  每个 scheme 含完整 GeoJSON + 统计
     """
     from back.algorithms.tsp import _build_pairwise_distances, nearest_neighbor, farthest_insertion
@@ -122,15 +230,17 @@ def plan_multi_poi_route(graph, poi_coords, mode='walk', preserved_order=False,
 
         # 两个启发式，各出一个方案
         schemes = []
+        algo_label_map = {'nearest-neighbor': 'A', 'farthest-insertion': 'B'}
         for algo_name, order_fn in [('nearest-neighbor', nearest_neighbor),
                                      ('farthest-insertion', farthest_insertion)]:
             order_idx, _ = order_fn(dist_matrix, start_idx=0)
             scheme = _stitch_segments(graph, poi_coords, order_idx, mode,
-                                      blocked_segment_id)
+                                      blocked_segment_id, poi_names=poi_names)
             if scheme is not None:
                 scheme['tsp_algorithm'] = algo_name
                 scheme['visit_order'] = order_idx
                 scheme['schemeName'] = _label_for_algo(algo_name)
+                scheme['schemeId'] = f'multi-{algo_label_map.get(algo_name, len(schemes)+1)}'
                 schemes.append(scheme)
 
         if schemes:
@@ -139,18 +249,20 @@ def plan_multi_poi_route(graph, poi_coords, mode='walk', preserved_order=False,
 
     # ---------- 手动排序 / 降级 ----------
     scheme = _stitch_segments(graph, poi_coords, list(range(len(poi_coords))),
-                              mode, blocked_segment_id)
+                              mode, blocked_segment_id, poi_names=poi_names)
     if scheme is None:
         return None
+    scheme['schemeId'] = 'multi-manual'  # 🆕 手动排序用独立 ID
     scheme['tsp_algorithm'] = 'preserved-order'
     scheme['visit_order'] = list(range(len(poi_coords)))
     scheme['schemeName'] = '按用户顺序'
     return {"schemeList": [scheme]}
 
 
-def _stitch_segments(graph, coords, order_idx, mode, blocked_segment_id):
+def _stitch_segments(graph, coords, order_idx, mode, blocked_segment_id, poi_names=None):
     """
-    按给定顺序依次调 plan_route，把每段的 segments + GeoJSON 拼接
+    按给定顺序依次调 plan_route，把每段的 GeoJSON 拼接
+    ⚠️ 不做任何直线 fallback！路网不通就是不通
     """
     all_segments = []
     all_coords = []
@@ -158,39 +270,88 @@ def _stitch_segments(graph, coords, order_idx, mode, blocked_segment_id):
     total_time_sec = 0.0
     total_transit = 0
     backend_calc_ms = 0.0
+    failed_segments = []  # 🆕 记录失败的段
+    seg_pieces = []  # 🆕 记录每段成功返回的 piece
 
     for seg_i in range(len(order_idx) - 1):
         i = order_idx[seg_i]
         j = order_idx[seg_i + 1]
+        from_name = poi_names[i] if poi_names else f'点{i+1}'
+        to_name   = poi_names[j] if poi_names else f'点{j+1}'
+
         piece = plan_route(
             graph, coords[i], coords[j],
             mode=mode, algorithm='astar',
             blocked_segment_id=blocked_segment_id,
         )
-        if piece is None:
-            return None  # 有一段不通则整条放弃
 
-        # 第一段保留全部 coords；后续段去掉首点（和上一段末点重复）
+        # 🆕 主模式不通 → 尝试地铁（哪怕用户选了 walk）
+        if piece is None and mode != 'metro':
+            piece = plan_route(
+                graph, coords[i], coords[j],
+                mode='metro', algorithm='astar',
+                blocked_segment_id=blocked_segment_id,
+            )
+            if piece is not None:
+                print(f'[multi-poi] 💡 {from_name}→{to_name} walk 不通，metro 打通了')
+
+        if piece is None:
+            # 🆕 真的不通 → 明确记录，不造假
+            print(f'[multi-poi] ❌ 路段 {from_name}({coords[i]}) → {to_name}({coords[j]}) 路网不通，跳过')
+            failed_segments.append({
+                'fromName': from_name, 'toName': to_name,
+                'fromCoord': coords[i], 'toCoord': coords[j]
+            })
+            seg_pieces.append(None)
+            continue
+
+        # 成功：拼接 coords
         seg_coords = piece['geometry']['coordinates']
         if seg_i == 0:
             all_coords.extend(seg_coords)
         else:
             all_coords.extend(seg_coords[1:])
 
-        all_segments.extend(piece['segments'])
         total_distance += piece['total_distance_m']
         total_time_sec += piece['total_time_sec']
         total_transit += piece['transit_count']
         backend_calc_ms += piece.get('backend_calc_ms', 0)
+        seg_pieces.append(piece)
+
+        # 本 segment 带 coords + mode 统计（🆕 保留地铁/换乘信息）
+        km = round(piece['total_distance_m'] / 1000, 1)
+        node_segs = piece.get('segments', [])
+        mode_set = set(s.get('mode', 'walk') for s in node_segs)
+        has_metro = 'metro' in mode_set
+        has_transfer = 'transfer' in mode_set
+        primary_mode = 'metro' if has_metro else 'walk'
+        seg_transit = piece.get('transit_count', 0)
+        all_segments.append({
+            "fromLabel": from_name,
+            "toLabel":   to_name,
+            "distanceKm": km,
+            "distanceM":  round(piece['total_distance_m'], 1),
+            "durationMin": round(piece['total_time_min'], 1),
+            "primaryMode": primary_mode,          # 🆕 'metro' | 'walk'
+            "hasMetro": has_metro,                # 🆕 是否含地铁
+            "hasTransfer": has_transfer,          # 🆕 是否含换乘
+            "transferCount": seg_transit,         # 🆕 这段内换乘次数
+            "coords":     seg_coords,
+            "isFallback": False,
+            "nodeSegments": node_segs,            # 🆕 嵌套节点级（含 mode='metro'）
+        })
 
     if not all_coords:
+        print(f'[multi-poi] 所有段都不通，整条放弃')
         return None
 
-    return {
+    scheme = {
         "schemeId": "multi",
         "total_distance_m": round(total_distance, 1),
         "total_time_min":   round(total_time_sec / 60, 1),
         "transitCount":     total_transit,
+        "isPartial":        len(failed_segments) > 0,     # 🆕 标记不完整
+        "failedSegments":   failed_segments,               # 🆕 哪些段失败了
         "geojson": {
             "type": "FeatureCollection",
             "features": [{
@@ -202,6 +363,7 @@ def _stitch_segments(graph, coords, order_idx, mode, blocked_segment_id):
         "segments": all_segments,
         "backend_calc_ms": round(backend_calc_ms, 1),
     }
+    return scheme
 
 
 def _allowed_edge_modes(user_mode):

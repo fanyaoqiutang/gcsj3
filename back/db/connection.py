@@ -12,5 +12,6 @@ def get_connection():   # 创建数据库连接
         dbname=Config.DB_NAME,
         user=Config.DB_USER,
         password=Config.DB_PASS,
-        cursor_factory=RealDictCursor       # 用于返回字典格式的查询结果（按字段名取值）
+        client_encoding='utf8',       # 🆕 解决站名乱码
+        cursor_factory=RealDictCursor
     )
