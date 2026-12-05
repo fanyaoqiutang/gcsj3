@@ -6,6 +6,45 @@ from back.services.route_service import plan_route, plan_multi_poi_route
 route_bp = Blueprint('route', __name__)
 
 
+@route_bp.route('/recommend-by-duration', methods=['POST'])
+def recommend_by_duration():
+    """
+    4.4 时长约束路线推荐
+    请求 JSON:
+    {
+      "maxDurationMin":   300,          // 必填，总游览时长（分钟）
+      "origin":           [104.07, 30.65], // 可选，出发点
+      "mode":             "walk",        // 可选，walk | metro
+      "candidatePoiIds":  [1, 2, ...]   // 可选，候选 POI gid 列表
+    }
+    返回: { schemeList: [ {...} ] }
+      每个 scheme 额外包含 includedPois / excludedPois / totalStayMin / budgetUsedPercent
+    """
+    from back.services.duration_recommend import recommend_by_duration as _recommend
+
+    data = request.get_json(silent=True) or {}
+    max_min = data.get('maxDurationMin')
+    if not max_min or not isinstance(max_min, (int, float)) or max_min <= 0:
+        return jsonify({"error": "maxDurationMin 必填且 > 0"}), 400
+
+    origin = data.get('origin')
+    mode = data.get('mode', 'walk')
+    candidate_ids = data.get('candidatePoiIds')
+
+    result = _recommend(
+        current_app.graph_builder,
+        max_duration_min=max_min,
+        origin_xy=origin,
+        mode=mode,
+        candidate_poi_ids=candidate_ids,
+    )
+
+    if result is None:
+        return jsonify({"error": "推荐失败（可能 POI 数据为空或路网不可达）"}), 404
+
+    return jsonify(result)
+
+
 @route_bp.route('/plan', methods=['POST'])
 def plan():
     """
@@ -29,37 +68,55 @@ def plan():
     if not origin or not dest:
         return jsonify({"error": "origin 和 destination 必填"}), 400
 
-    result = plan_route(current_app.graph_builder, origin, dest, mode, algo,
-                        blocked_segment_id=blocked)
+    def _build_scheme(result, label):
+        return {
+            "schemeName": label,
+            "geojson": {
+                "type": "FeatureCollection",
+                "features": [{
+                    "type": "Feature",
+                    "geometry": result['geometry'],
+                    "properties": {
+                        "mode": mode,
+                        "distance": result['total_distance_m'],
+                        "duration": int(result['total_time_min']),
+                        "transitCount": result['transit_count'],
+                        "algorithm": algo
+                    }
+                }]
+            },
+            "segments": result['segments'],
+            "total_distance_m": result['total_distance_m'],
+            "total_time_min": int(result['total_time_min']),
+            "transitCount": result['transit_count'],
+            "algorithmName": algo,
+            "backendCalcMs": result.get('backend_calc_ms'),
+            "isBlocked": label.startswith('🚧'),
+            "isSnapAdjusted": result.get('isSnapAdjusted', False),
+            "snapWarnings": result.get('snap_warnings', []),
+            "startSnapDistanceM": result.get('start_snap_distance_m', 0),
+            "endSnapDistanceM":   result.get('end_snap_distance_m', 0),
+        }
 
+    if blocked:
+        normal = plan_route(current_app.graph_builder, origin, dest, mode, algo,
+                            blocked_segment_id=None)
+        detour = plan_route(current_app.graph_builder, origin, dest, mode, algo,
+                            blocked_segment_id=blocked)
+        if normal is None and detour is None:
+            return jsonify({"error": "无可达路径"}), 404
+        schemes = []
+        if normal:
+            schemes.append(_build_scheme(normal, "推荐路线（原始）"))
+        if detour:
+            schemes.append(_build_scheme(detour, "🚧 绕行路线（已封闭）"))
+        return jsonify({"schemeList": schemes})
+
+    result = plan_route(current_app.graph_builder, origin, dest, mode, algo,
+                        blocked_segment_id=None)
     if result is None:
         return jsonify({"error": "无可达路径"}), 404
-
-    geojson = {
-        "type": "FeatureCollection",
-        "features": [{
-            "type": "Feature",
-            "geometry": result['geometry'],
-            "properties": {
-                "mode": mode,
-                "distance":   result['total_distance_m'],
-                "duration":   int(result['total_time_min']),
-                "transitCount": result['transit_count'],
-                "algorithm":  algo
-            }
-        }]
-    }
-    return jsonify({
-        "geojson": geojson,
-        "segments": result['segments'],
-        "metrics": {
-            "distance":      result['total_distance_m'],
-            "duration":      int(result['total_time_min']),
-            "transitCount":  result['transit_count']
-        },
-        "algorithmName": algo,
-        "backendCalcMs":  result.get('backend_calc_ms'),
-    })
+    return jsonify({"schemeList": [_build_scheme(result, "推荐路线")]})
 
 
 @route_bp.route('/multi-poi', methods=['POST'])

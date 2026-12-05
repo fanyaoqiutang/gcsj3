@@ -20,35 +20,43 @@ const fmtDistance = (m) => {
 
 // ============ 适配器函数（后端返回 → 前端 schemeList 格式） ============
 
-/** 后端 /api/route/plan → 前端 { schemeList: [scheme] } */
+/** 后端 /api/route/plan → 前端 { schemeList }（统一 schemeList 格式，支持封闭绕行对比） */
 function adaptPlanResponse(data, startMeta, endMeta) {
-  if (!data) return { schemeList: [] }
-  const coords = data.geojson?.features?.[0]?.geometry?.coordinates || []
-  const distanceM = data.metrics?.distance ?? 0
-  const durationMin = data.metrics?.duration ?? 0
-
-  const scheme = {
-    schemeId: 'scheme-A',
-    schemeName: '推荐路线',
-    totalDistance:    fmtDistance(distanceM),
-    totalDistanceM:   distanceM,
-    totalTravelTime:  `${durationMin}分钟`,
-    totalDurationMin: durationMin,
-    transferCount:    data.metrics?.transitCount ?? 0,
-    spotList: [
-      { spotId: 'start', name: startMeta?.name || '起点',
-        lon: startMeta?.lon ?? coords[0]?.[0], lat: startMeta?.lat ?? coords[0]?.[1], stayMinutes: 0 },
-      { spotId: 'end',   name: endMeta?.name   || '终点',
-        lon: endMeta?.lon   ?? coords.at(-1)?.[0], lat: endMeta?.lat ?? coords.at(-1)?.[1], stayMinutes: 0 },
-    ],
-    routeGeoJson:  data.geojson,
-    pathPoints:    coords,
-    segments:      data.segments || [],
-    algorithmName: data.algorithmName || 'astar',
-    backendCalcMs:  data.backendCalcMs,
-    expandNodeCount: null,   // 后端暂未返回，前端 Dev 页显示 '—'
+  if (!data?.schemeList) return { schemeList: [] }
+  return {
+    schemeList: data.schemeList.map((s, idx) => {
+      const coords = s.geojson?.features?.[0]?.geometry?.coordinates || []
+      const distanceM = s.total_distance_m ?? 0
+      const durationMin = s.total_time_min ?? 0
+      const props = s.geojson?.features?.[0]?.properties || {}
+      return {
+        schemeId:       `scheme-${String.fromCharCode(65 + idx)}`,
+        schemeName:     s.schemeName || (idx === 0 ? '推荐路线' : `方案${idx + 1}`),
+        isBlocked:      !!s.isBlocked,
+        totalDistance:  fmtDistance(distanceM),
+        totalDistanceM: distanceM,
+        totalTravelTime: `${durationMin}分钟`,
+        totalDurationMin: durationMin,
+        transferCount:  s.transitCount ?? props.transitCount ?? 0,
+        spotList: [
+          { spotId: 'start', name: startMeta?.name || '起点',
+            lon: startMeta?.lon ?? coords[0]?.[0], lat: startMeta?.lat ?? coords[0]?.[1], stayMinutes: 0 },
+          { spotId: 'end',   name: endMeta?.name   || '终点',
+            lon: endMeta?.lon   ?? coords.at(-1)?.[0], lat: endMeta?.lat ?? coords.at(-1)?.[1], stayMinutes: 0 },
+        ],
+        routeGeoJson: s.geojson,
+        pathPoints:   coords,
+        segments:     s.segments || [],
+        algorithmName: s.algorithmName || 'astar',
+        backendCalcMs: s.backendCalcMs ?? s.backend_calc_ms,
+        expandNodeCount: null,
+        isSnapAdjusted: !!s.isSnapAdjusted,
+        snapWarnings:   s.snapWarnings || [],
+        startSnapDistanceM: s.startSnapDistanceM || 0,
+        endSnapDistanceM:   s.endSnapDistanceM || 0,
+      }
+    })
   }
-  return { schemeList: [scheme] }
 }
 
 /** 后端 /api/route/multi-poi → 前端 { schemeList } 并做字段归一化 */
@@ -74,9 +82,11 @@ function adaptMultiPoiResponse(data, poiFullList = []) {
         : []
       const distanceM = s.total_distance_m ?? 0
       const durationMin = s.total_time_min ?? 0
+      const routeMode = s.routeMode || 'walk'
       return {
         schemeId:         s.schemeId || `scheme-${idx + 1}`,
         schemeName:       s.schemeName || `方案${idx + 1}`,
+        routeMode,
         totalDistance:    fmtDistance(distanceM),
         totalDistanceM:   distanceM,
         totalTravelTime:  `${durationMin}分钟`,
@@ -86,11 +96,55 @@ function adaptMultiPoiResponse(data, poiFullList = []) {
         routeGeoJson:     s.geojson,
         pathPoints:       coords,
         segments:         s.segments || [],
-        isPartial:        !!s.isPartial,             // 🆕 部分路段无路网
-        failedSegments:   s.failedSegments || [],     // 🆕 哪些段失败了
+        isPartial:        !!s.isPartial,
+        failedSegments:   s.failedSegments || [],
         algorithmName:    s.tsp_algorithm || s.algorithmName || 'astar',
         backendCalcMs:    s.backend_calc_ms ?? s.backendCalcMs,
         expandNodeCount:  null,
+      }
+    })
+  }
+}
+
+/** 后端 /api/route/recommend-by-duration → 前端 { schemeList } */
+function adaptDurationRecommend(data) {
+  if (!data?.schemeList) return { schemeList: [] }
+  return {
+    schemeList: data.schemeList.map((s, idx) => {
+      const coords = s.geojson?.features?.[0]?.geometry?.coordinates || []
+      const includedPois = s.includedPois || []
+      const spotList = includedPois.map(p => ({
+        spotId:    `poi_${p.gid}`,
+        name:      p.name,
+        lon:       p.lon,
+        lat:       p.lat,
+        stayMinutes: p.stay_min,
+        flowIndex:  p.flow_index,
+        density:    p.density,
+      }))
+      return {
+        schemeId:         s.schemeId || `duration-${idx + 1}`,
+        schemeName:       s.schemeName || `时长推荐方案${idx + 1}`,
+        totalDistance:    fmtDistance(s.total_distance_m ?? 0),
+        totalDistanceM:   s.total_distance_m ?? 0,
+        totalTravelTime:  `${s.total_time_min ?? 0}分钟`,
+        totalDurationMin: s.total_time_min ?? 0,
+        transferCount:    s.transitCount ?? 0,
+        spotList,
+        routeGeoJson:     s.geojson,
+        pathPoints:       coords,
+        segments:         s.segments || [],
+        algorithmName:    s.algorithmName || 'greedy-density',
+        backendCalcMs:    s.backend_calc_ms ?? s.backendCalcMs,
+        durationExtra: {
+          totalStayMin:      s.totalStayMin,
+          totalMoveMin:      s.totalMoveMin,
+          budgetUsedPercent: s.budgetUsedPercent,
+          budgetMaxMin:      s.budgetMaxMin,
+          includedPois:      includedPois,
+          excludedPois:      s.excludedPois || [],
+          message:           s.message,
+        },
       }
     })
   }
@@ -156,5 +210,24 @@ export const routeApi = {
     if (USE_MOCK) return []
     const res = await http.get('/api/route/blocked-segments')
     return res.data || []
+  },
+
+  /** 4.4 时长约束路线推荐 */
+  async recommendByDuration(params) {
+    if (USE_MOCK) {
+      return new Promise(resolve => {
+        setTimeout(() => {
+          resolve({ schemeList: [] })
+        }, 300)
+      })
+    }
+    const body = {
+      maxDurationMin: params.maxDurationMin,
+      origin: params.origin || null,
+      mode: params.mode || 'walk',
+      candidatePoiIds: params.candidatePoiIds || null,
+    }
+    const res = await http.post('/api/route/recommend-by-duration', body)
+    return adaptDurationRecommend(res.data)
   },
 }

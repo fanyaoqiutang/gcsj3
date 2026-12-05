@@ -61,15 +61,24 @@
         </div>
       </div>
 
-      <!-- 时长约束（仅多景点页） -->
+      <!-- 时长约束（4.4 功能） -->
       <div class="sticky-card">
         <h3 class="card-title">⏱️ 游览时长约束</h3>
-        <div class="input-row">
-          <input type="number" v-model.number="timeLimit" min="30" step="10" />
-          <span class="unit">分钟</span>
-        </div>
-        <div class="budget-presets">
-          <button v-for="p in [120, 240, 360, 480]" :key="p" class="preset-btn" @click="timeLimit = p">{{ p }}min</button>
+        <label class="switch-row">
+          <input type="checkbox" v-model="enableDuration" />
+          <span>启用时长智能推荐</span>
+        </label>
+        <div v-if="enableDuration" style="margin-top:8px;">
+          <div class="input-row">
+            <input type="number" v-model.number="timeLimit" min="30" step="10" />
+            <span class="unit">分钟</span>
+          </div>
+          <div class="budget-presets">
+            <button v-for="p in [120, 240, 360, 480]" :key="p" class="preset-btn" @click="timeLimit = p">{{ p }}min</button>
+          </div>
+          <div class="hint-row" style="margin-top:6px;">
+            💡 系统会按"价值密度贪心"自动筛选景点，优先保留评分高+路线短的点
+          </div>
         </div>
       </div>
 
@@ -93,8 +102,8 @@
         </select>
       </div>
 
-      <button class="btn-primary plan-btn" :disabled="store.multiPoiList.length < 2 || loading" @click="handlePlan">
-        {{ loading ? '规划中...' : `🎯 规划路线（${store.multiPoiList.length}个景点）` }}
+      <button class="btn-primary plan-btn" :disabled="(store.multiPoiList.length < 2 && !enableDuration) || loading || (enableDuration && (!timeLimit || timeLimit < 30))" @click="handlePlan">
+        {{ loading ? '规划中...' : (enableDuration ? `⏱️ ${timeLimit}分钟时长推荐` : `🎯 规划路线（${store.multiPoiList.length}个景点）`) }}
       </button>
     </aside>
 
@@ -136,13 +145,19 @@
           </div>
 
           <div class="scheme-title">
-            <span class="scheme-color" :style="{background: schemeColor(s.schemeId)}"></span>
+            <span class="scheme-color" :style="{background: schemeColor(s)}"></span>
             <strong>{{ s.schemeName }}</strong>
+            <span class="mode-pill" :class="s.routeMode==='metro' ? 'metro' : 'walk'">
+              {{ s.routeMode==='metro' ? '🚇 地铁' : '🚶 步行' }}
+            </span>
           </div>
           <div class="scheme-metrics">
             <span>📍 {{ s.totalDistance }}</span>
             <span>⏱️ {{ s.totalTravelTime }}</span>
             <span v-if="s.transferCount">🔄 换乘{{ s.transferCount }}次</span>
+          </div>
+          <div v-if="s.isSnapAdjusted" class="snap-warning">
+            ⚠️ 部分景点偏离路网数据，接入段为直线估算
           </div>
           <!-- 🧭 手动模式：当前方案可拖拽排序 -->
           <draggable
@@ -291,6 +306,7 @@ onUnmounted(() => mapRef.value?.resetPoiMarkers?.())
 const sortMode = ref('tsp')
 const travelMode = ref('walk')
 const timeLimit = ref(240)
+const enableDuration = ref(false)
 const blockedSel = ref('')
 const loading = ref(false)
 const schemeList = ref([])
@@ -450,7 +466,7 @@ watch(schemeList, list => {
       mapRef.value?.addRouteOption?.({
         optionId: scheme.schemeId,
         mode: travelMode.value,
-        color: schemeColor(scheme.schemeId),
+        color: schemeColor(scheme),
         coordinates: coords,
         segments: nodeSegs  // 🆕 展平后的节点级分段，按段渲染线型
       })
@@ -467,25 +483,59 @@ function togglePoi(p) {
   else store.addMultiPoi({ id: p.id, name: p.name, lon: p.lon, lat: p.lat, stayMinutes: p.stayDuration || 30 })
 }
 
-function schemeColor(id) {
-  const map = { 'scheme-A': '#e74c3c', 'scheme-B': '#27ae60', 'scheme-C': '#3498db' }
-  return map[id] || '#888'
+function schemeColor(s) {
+  const id = typeof s === 'string' ? s : s.schemeId
+  const mode = typeof s === 'string' ? null : s.routeMode
+  const walkColors = { 'multi-A': '#e74c3c', 'multi-B': '#e67e22', 'multi-manual': '#c0392b' }
+  const metroColors = { 'multi-A': '#3498db', 'multi-B': '#9b59b6', 'multi-manual': '#2980b9' }
+  if (mode === 'metro') return metroColors[id] || '#9b59b6'
+  const c = walkColors[id]
+  if (c) return c
+  if (id?.includes('-walk')) return '#e74c3c'
+  if (id?.includes('-metro')) return '#3498db'
+  return '#888'
 }
 
 async function handlePlan() {
-  if (store.multiPoiList.length < 2) return
   loading.value = true
   try {
-    const res = await routeApi.planMultiPoiRoute({
-      poiCoords: store.getMultiPoiCoords(),
-      poiNames:  store.multiPoiList.map(p => p.name || ''),  // 🆕 传 POI 名字
-      poiFullList: store.multiPoiList,
-      mode: travelMode.value,
-      blockedSegmentId: blockedSel.value || null,
-      preservedOrder: sortMode.value === 'manual'
-    })
-    schemeList.value = res.schemeList
-    store.setCurrentScheme(res.schemeList[0].schemeId)
+    if (enableDuration.value) {
+      // 4.4 时长约束推荐
+      const candidateIds = store.multiPoiList.map(p => {
+        const m = p.id?.match(/poi_flask_(\d+)/)
+        return m ? parseInt(m[1]) : null
+      }).filter(Boolean)
+      const res = await routeApi.recommendByDuration({
+        maxDurationMin: timeLimit.value,
+        origin: null,
+        mode: travelMode.value,
+        candidatePoiIds: candidateIds.length ? candidateIds : null,
+      })
+      schemeList.value = res.schemeList
+      store.setCurrentScheme(res.schemeList[0]?.schemeId || '')
+      if (res.schemeList[0]?.durationExtra?.includedPois?.length) {
+        store.multiPoiList = res.schemeList[0].durationExtra.includedPois.map(p => ({
+          id: `poi_flask_${p.gid}`,
+          name: p.name,
+          lon: p.lon,
+          lat: p.lat,
+          stayDuration: p.stay_min,
+          crowdIndex: p.flow_index,
+        }))
+      }
+    } else {
+      if (store.multiPoiList.length < 2) return
+      const res = await routeApi.planMultiPoiRoute({
+        poiCoords: store.getMultiPoiCoords(),
+        poiNames:  store.multiPoiList.map(p => p.name || ''),
+        poiFullList: store.multiPoiList,
+        mode: travelMode.value,
+        blockedSegmentId: blockedSel.value || null,
+        preservedOrder: sortMode.value === 'manual'
+      })
+      schemeList.value = res.schemeList
+      store.setCurrentScheme(res.schemeList[0].schemeId)
+    }
   } finally { loading.value = false }
 }
 
@@ -572,6 +622,8 @@ async function regenerateManual() {
 .add-btn-row { margin-top:8px; }
 
 .mode-switch { display:flex; gap:6px; }
+.switch-row { display:flex; align-items:center; gap:8px; font-size:12px; color:#555; cursor:pointer; }
+.switch-row input { margin:0; }
 .mode-btn { flex:1; padding:8px; border:1px solid var(--color-border); background:#fff; border-radius:var(--radius-btn); font-size:11px; cursor:pointer; }
 .mode-btn.active { background:var(--color-primary); color:#fff; border-color:var(--color-primary); }
 
@@ -598,8 +650,12 @@ async function regenerateManual() {
 .scheme-card.active { border-color:var(--color-primary); box-shadow:0 0 0 1px var(--color-primary); }
 .scheme-title { display:flex; align-items:center; gap:8px; font-size:13px; margin-bottom:4px; }
 .scheme-title strong { color:var(--color-text); }
+.mode-pill { font-size:10px; padding:2px 8px; border-radius:10px; font-weight:600; flex-shrink:0; }
+.mode-pill.walk  { background:#fdecea; color:#c0392b; }
+.mode-pill.metro { background:#eaf4fd; color:#2980b9; }
 .scheme-color { width:12px; height:12px; border-radius:50%; flex-shrink:0; }
 .scheme-metrics { font-size:11px; color:#666; margin:4px 0; display:flex; gap:10px; flex-wrap:wrap; }
+.snap-warning { font-size:11px; color:#a05a1c; background:#fff3cd; border:1px solid #ffc107; border-radius:4px; padding:6px 8px; margin:6px 0; line-height:1.4; }
 
 .spot-list.draggable { list-style:none; padding:0; margin:6px 0 0; font-size:12px; }
 .spot-list.draggable li {

@@ -129,13 +129,16 @@
         <template v-for="s in schemeList" :key="s.schemeId">
           <div class="scheme-card sticky-card" :class="{ active: store.currentSchemeId===s.schemeId }" @click="store.setCurrentScheme(s.schemeId)">
             <div class="scheme-title">
-              <span class="scheme-color" :style="{background: schemeColor(s.schemeId)}"></span>
+              <span class="scheme-color" :style="{background: schemeColor(s)}"></span>
               <strong>{{ s.schemeName }}</strong>
             </div>
             <div class="scheme-metrics">
               <span>📍 {{ s.totalDistance }}</span>
               <span>⏱️ {{ s.totalTravelTime }}</span>
               <span v-if="s.transferCount > 0">🔄 换乘{{ s.transferCount }}次</span>
+            </div>
+            <div v-if="s.isSnapAdjusted" class="snap-warning">
+              ⚠️ 路网数据未覆盖此区域（起点偏差{{ Math.round(s.startSnapDistanceM) }}m，终点偏差{{ Math.round(s.endSnapDistanceM) }}m），接入段为直线估算
             </div>
             <ul class="spot-list">
               <li v-for="(sp, i) in s.spotList" :key="sp.spotId">{{ i+1 }}. {{ sp.name }}</li>
@@ -171,7 +174,7 @@
           <RouteSummary
             :scheme="activeScheme"
             :mapRef="mapRef"
-            :schemeColor="schemeColor(activeScheme.schemeId)"
+            :schemeColor="schemeColor(activeScheme)"
             :travelMode="travelMode"
           />
         </div>
@@ -442,7 +445,7 @@ watch(schemeList, list => {
       mapRef.value?.addRouteOption?.({
         optionId: scheme.schemeId,
         mode: travelMode.value,
-        color: schemeColor(scheme.schemeId),
+        color: schemeColor(scheme),
         coordinates: coords,
         segments: segList  // 🆕 把后端返回的分段传给地图，按段渲染线型
       })
@@ -462,8 +465,11 @@ function format(poi) {
   const name = poi.name
   return name ? `${name} (${lon.toFixed(3)}, ${lat.toFixed(3)})` : `${lon.toFixed(3)}, ${lat.toFixed(3)}`
 }
-function schemeColor(id) {
-  const map = { 'scheme-A': '#e74c3c', 'scheme-B': '#27ae60', 'scheme-C': '#3498db' }
+function schemeColor(s) {
+  const id = typeof s === 'string' ? s : s.schemeId
+  const blocked = typeof s === 'string' ? false : !!s.isBlocked
+  if (blocked) return '#f39c12'
+  const map = { 'scheme-A': '#27ae60', 'scheme-B': '#e74c3c', 'scheme-C': '#3498db' }
   return map[id] || '#888'
 }
 
@@ -554,6 +560,7 @@ async function handlePlan() {
 .scheme-title { display:flex; align-items:center; gap:8px; font-size:13px; color:var(--color-text); margin-bottom:4px; }
 .scheme-color { width:12px; height:12px; border-radius:50%; flex-shrink:0; }
 .scheme-metrics { font-size:11px; color:#666; margin:4px 0; display:flex; gap:10px; flex-wrap:wrap; }
+.snap-warning { font-size:11px; color:#a05a1c; background:#fff3cd; border:1px solid #ffc107; border-radius:4px; padding:6px 8px; margin:6px 0; line-height:1.4; }
 .spot-list { list-style:none; padding:0; margin:6px 0 0; font-size:12px; color:#555; }
 .spot-list li { padding:2px 0; }
 

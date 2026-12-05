@@ -64,9 +64,20 @@ def plan_route(graph, origin_xy, dest_xy, mode='walk', algorithm='astar',
     if start is None or end is None:
         print(f'[plan_route] ❌ nearest_node 返回 None (mode={mode})')
         return None
-    print(f'[plan_route] mode={mode}, start={start}, end={end}, '
-          f'start_metro={str(start).startswith("metro_")}, '
-          f'end_metro={str(end).startswith("metro_")}')
+
+    from back.algorithms.haversine import haversine_m
+    node_coords = graph.node_coords
+    start_snap_dist = haversine_m(origin_xy[0], origin_xy[1],
+                                  node_coords[start][0], node_coords[start][1])
+    end_snap_dist = haversine_m(dest_xy[0], dest_xy[1],
+                                node_coords[end][0], node_coords[end][1])
+    SNAP_WARN_THRESHOLD = 500
+    snap_warnings = []
+    if start_snap_dist > SNAP_WARN_THRESHOLD:
+        snap_warnings.append(f"起点偏离路网节点 {start_snap_dist:.0f}m，可能不在路网覆盖范围内")
+    if end_snap_dist > SNAP_WARN_THRESHOLD:
+        snap_warnings.append(f"终点偏离路网节点 {end_snap_dist:.0f}m，可能不在路网覆盖范围内")
+    print(f'[plan_route] mode={mode}, start={start} snap偏差={start_snap_dist:.0f}m, end={end} snap偏差={end_snap_dist:.0f}m')
 
     # 2. 封闭路段绕行：临时删边
     removed_edges = []  # 保存被删的边，跑完后还原
@@ -143,24 +154,43 @@ def plan_route(graph, origin_xy, dest_xy, mode='walk', algorithm='astar',
     node_names = _resolve_node_names(g, path)
     coords = [[g.nodes[n]['lon'], g.nodes[n]['lat']] for n in path]
 
+    if start_snap_dist > 10:
+        coords.insert(0, [origin_xy[0], origin_xy[1]])
+    if end_snap_dist > 10:
+        coords.append([dest_xy[0], dest_xy[1]])
+
     # 6. 组装 segments（带节点名 + 换乘标注 + 段轨迹）
     segments = []
+    if start_snap_dist > 10:
+        real_start = [origin_xy[0], origin_xy[1]]
+        snap_start = [g.nodes[path[0]]['lon'], g.nodes[path[0]]['lat']]
+        real_snap = haversine_m(real_start[0], real_start[1], snap_start[0], snap_start[1])
+        segments.append({
+            "mode": "access",
+            "from": "USER_ORIGIN", "to": path[0],
+            "fromName": "起点(用户选择)",
+            "toName": node_names.get(path[0], path[0]),
+            "distance_m": round(real_snap, 1),
+            "time_sec":   round(real_snap / 1.4, 1),
+            "coords": [real_start, snap_start],
+            "isSnapFix": True,
+        })
+
     for i in range(len(path) - 1):
         u, v = path[i], path[i + 1]
         edge = g[u][v]
         mode = edge.get('mode', 'walk')
-        # 🆕 补每段的坐标轨迹：从整条 geometry 切片（至少两点）
-        seg_coords = [coords[i], coords[i + 1]]
+        seg_coords = [coords[i + (1 if start_snap_dist > 10 else 0)],
+                      coords[i + 1 + (1 if start_snap_dist > 10 else 0)]]
         seg = {
             "mode": mode,
             "from": u, "to": v,
-            "fromName": node_names.get(u, u),  # 🆕 节点可读名
+            "fromName": node_names.get(u, u),
             "toName":   node_names.get(v, v),
             "distance_m": round(edge.get('length_m', 0), 1),
             "time_sec":   round(edge.get('weight', 0), 1),
-            "coords":     seg_coords,  # 🆕 每段自己的坐标序列
+            "coords":     seg_coords,
         }
-        # 🆕 transfer 段标注换乘提示
         if mode == 'transfer':
             if u.startswith('metro_'):
                 seg['transferNote'] = f"🚇 从 {node_names.get(u, '地铁')} 出站步行"
@@ -169,6 +199,21 @@ def plan_route(graph, origin_xy, dest_xy, mode='walk', algorithm='astar',
         elif mode == 'metro':
             seg['transferNote'] = f"🚇 {node_names.get(u,'')} → {node_names.get(v,'')}"
         segments.append(seg)
+
+    if end_snap_dist > 10:
+        snap_end = [g.nodes[path[-1]]['lon'], g.nodes[path[-1]]['lat']]
+        real_end = [dest_xy[0], dest_xy[1]]
+        real_snap = haversine_m(snap_end[0], snap_end[1], real_end[0], real_end[1])
+        segments.append({
+            "mode": "access",
+            "from": path[-1], "to": "USER_DEST",
+            "fromName": node_names.get(path[-1], path[-1]),
+            "toName": "终点(用户选择)",
+            "distance_m": round(real_snap, 1),
+            "time_sec":   round(real_snap / 1.4, 1),
+            "coords": [snap_end, real_end],
+            "isSnapFix": True,
+        })
 
     # 7. 🆕 调试日志：打印 segment 明细
     mode_counter = {}
@@ -193,12 +238,19 @@ def plan_route(graph, origin_xy, dest_xy, mode='walk', algorithm='astar',
 
     calc_ms = round((time.perf_counter() - t0) * 1000, 1)
 
+    access_dist_m = sum(s['distance_m'] for s in segments if s.get('isSnapFix'))
+    access_time_sec = sum(s['time_sec'] for s in segments if s.get('isSnapFix'))
+
     return {
         "start_node": start,
         "end_node": end,
-        "total_distance_m": round(length_m, 1),
-        "total_time_sec":   round(cost_sec, 1),
-        "total_time_min":   round(cost_sec / 60, 1),
+        "start_snap_distance_m": round(start_snap_dist, 1),
+        "end_snap_distance_m":   round(end_snap_dist, 1),
+        "snap_warnings":        snap_warnings,
+        "isSnapAdjusted":       start_snap_dist > SNAP_WARN_THRESHOLD or end_snap_dist > SNAP_WARN_THRESHOLD,
+        "total_distance_m": round(length_m + access_dist_m, 1),
+        "total_time_sec":   round(cost_sec + access_time_sec, 1),
+        "total_time_min":   round((cost_sec + access_time_sec) / 60, 1),
         "transit_count":    transit_count,
         "segments": segments,
         "geometry": {
@@ -213,50 +265,56 @@ def plan_route(graph, origin_xy, dest_xy, mode='walk', algorithm='astar',
 def plan_multi_poi_route(graph, poi_coords, mode='walk', preserved_order=False,
                           blocked_segment_id=None, poi_names=None):
     """
-    多景点游览路线规划
-      preserved_order=False → TSP 启发式自动排序（最近邻 + 最远插入 → 两个方案）
-      preserved_order=True  → 按用户传入顺序逐段规划拼接成完整路线
+    多景点游览路线规划（4.3 多维度方案：walk-only vs metro 对比）
+      preserved_order=False → TSP 启发式自动排序 → 每种启发式同时出 walk-only + metro
+      preserved_order=True  → 按用户传入顺序  → 同时出 walk-only + metro
     poi_names: 可选，每个 POI 对应的名字列表（和 poi_coords 等长）
-    返回 { schemeList: [ {...}, ... ] }  每个 scheme 含完整 GeoJSON + 统计
+    返回 { schemeList: [ {...}, ... ] }  最多 4 个方案（2启发式 × 2mode）
     """
     from back.algorithms.tsp import _build_pairwise_distances, nearest_neighbor, farthest_insertion
 
     if not poi_coords or len(poi_coords) < 2:
         return None
 
-    # ---------- TSP 自动排序 ----------
+    BASE_MODES = ['walk', 'metro']
+
+    def _build_order_schemes(order_idx, base_id, base_name, tsp_algo):
+        out = []
+        for m in BASE_MODES:
+            scheme = _stitch_segments(graph, poi_coords, order_idx, m,
+                                      blocked_segment_id, poi_names=poi_names)
+            if scheme is None:
+                continue
+            scheme['tsp_algorithm'] = tsp_algo
+            scheme['visit_order'] = order_idx
+            scheme['routeMode'] = m
+            scheme['schemeName'] = f"{base_name}{'·地铁' if m == 'metro' else ''}"
+            scheme['schemeId'] = f"{base_id}-{m}"
+            out.append(scheme)
+        return out
+
+    # ---------- TSP 自动排序（用 walk-only 距离矩阵求顺序） ----------
     if not preserved_order and len(poi_coords) > 2:
         dist_matrix, _ = _build_pairwise_distances(poi_coords, graph)
 
-        # 两个启发式，各出一个方案
         schemes = []
         algo_label_map = {'nearest-neighbor': 'A', 'farthest-insertion': 'B'}
         for algo_name, order_fn in [('nearest-neighbor', nearest_neighbor),
                                      ('farthest-insertion', farthest_insertion)]:
             order_idx, _ = order_fn(dist_matrix, start_idx=0)
-            scheme = _stitch_segments(graph, poi_coords, order_idx, mode,
-                                      blocked_segment_id, poi_names=poi_names)
-            if scheme is not None:
-                scheme['tsp_algorithm'] = algo_name
-                scheme['visit_order'] = order_idx
-                scheme['schemeName'] = _label_for_algo(algo_name)
-                scheme['schemeId'] = f'multi-{algo_label_map.get(algo_name, len(schemes)+1)}'
-                schemes.append(scheme)
+            base_id = f"multi-{algo_label_map[algo_name]}"
+            schemes.extend(_build_order_schemes(
+                order_idx, base_id, _label_for_algo(algo_name), algo_name))
 
         if schemes:
             return {"schemeList": schemes}
-        # TSP 失败则降级走 preserved_order
 
     # ---------- 手动排序 / 降级 ----------
-    scheme = _stitch_segments(graph, poi_coords, list(range(len(poi_coords))),
-                              mode, blocked_segment_id, poi_names=poi_names)
-    if scheme is None:
+    schemes = _build_order_schemes(
+        list(range(len(poi_coords))), 'multi-manual', '按用户顺序', 'preserved-order')
+    if not schemes:
         return None
-    scheme['schemeId'] = 'multi-manual'  # 🆕 手动排序用独立 ID
-    scheme['tsp_algorithm'] = 'preserved-order'
-    scheme['visit_order'] = list(range(len(poi_coords)))
-    scheme['schemeName'] = '按用户顺序'
-    return {"schemeList": [scheme]}
+    return {"schemeList": schemes}
 
 
 def _stitch_segments(graph, coords, order_idx, mode, blocked_segment_id, poi_names=None):
