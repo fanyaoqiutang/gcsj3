@@ -9,7 +9,7 @@ class Config:
     DB_PORT = 5432
     DB_NAME = "chengdu_gis"
     DB_USER = "postgres"
-    DB_PASS = "654321"
+    DB_PASS = "1234"  # 本地联调适配（黄依冉本机），待与王茜确认是否改为读环境变量
 
     # ---------- 路径规划参数 ----------
     WALK_SPEED_MS = 1.2

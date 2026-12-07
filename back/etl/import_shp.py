@@ -271,6 +271,16 @@ def insert_to_db(walk_edges, node_coords, stations, lines, pois, dry_run=False):
     try:
         cur = conn.cursor()
 
+        # ---------- 先清空旧数据（覆盖式更新）----------
+        log.info("  清空旧数据 ...")
+        cur.execute("TRUNCATE TABLE poi, metro_station, metro_line, walk_edge CASCADE")
+        # 重置 SERIAL 自增计数器
+        cur.execute("SELECT setval(pg_get_serial_sequence('poi',         'gid'),  1, false)")
+        cur.execute("SELECT setval(pg_get_serial_sequence('metro_station','gid'),  1, false)")
+        cur.execute("SELECT setval(pg_get_serial_sequence('metro_line',   'gid'),  1, false)")
+        cur.execute("SELECT setval(pg_get_serial_sequence('walk_edge',    'gid'),  1, false)")
+        log.info("    ✅ 四表已清空")
+
         # walk_edge
         log.info("  写入 walk_edge ...")
         for rec in walk_edges:
