@@ -15,17 +15,20 @@
 
       <div class="popup-content">
         <h3 class="popup-title">{{ poiData.name }}</h3>
+
+        <div v-if="poiData.type" class="popup-tag">🏷️ {{ poiData.type }}</div>
+        <p v-if="poiData.address" class="popup-field">📍 {{ poiData.address }}</p>
         <p class="popup-description">{{ poiData.description }}</p>
 
-        <div class="popup-meta">
-          <span class="meta-item">
-            <span class="meta-icon">⏱️</span>
-            预估停留 {{ formatDuration(poiData.stayDuration) }}
-          </span>
-          <span class="meta-item">
-            <span class="meta-icon">👥</span>
-            人流 {{ poiData.crowdIndex }}/5
-          </span>
+        <div class="popup-detail-grid">
+          <div v-if="poiData.openTime" class="popup-detail-item">
+            <span class="meta-icon">🕐</span>
+            <span>开放：{{ poiData.openTime }}</span>
+          </div>
+          <div v-if="poiData.ticketPrice" class="popup-detail-item">
+            <span class="meta-icon">🎫</span>
+            <span>门票：{{ poiData.ticketPrice }}</span>
+          </div>
         </div>
 
         <!-- 第六阶段：加入行程 -->
@@ -163,8 +166,23 @@ const crowdText = computed(() => {
   max-height: 80px; overflow-y: auto;
 }
 
-.popup-meta { display: flex; gap: 16px; font-size: 13px; color: #666; }
-.meta-item { display: flex; align-items: center; gap: 4px; }
+.popup-tag {
+  display: inline-block; font-size: 11px; color: #c44536;
+  background: rgba(196,69,54,0.08); border: 1px solid rgba(196,69,54,0.25);
+  border-radius: 10px; padding: 2px 8px; margin-bottom: 6px;
+}
+.popup-field {
+  font-size: 12px; color: #666; margin: 0 0 6px; line-height: 1.5;
+}
+.popup-detail-grid {
+  display: flex; flex-direction: column; gap: 4px;
+  margin-top: 8px; padding-top: 8px;
+  border-top: 1px dashed #e9ecef;
+}
+.popup-detail-item {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 12px; color: #555;
+}
 .meta-icon { font-size: 14px; }
 
 /* 第六阶段：加入行程 */

@@ -58,7 +58,7 @@ MIN_EDGE_LENGTH_M = 15
 
 
 def _node_id(lon, lat):
-    raw = f"{round(lon, 4):.4f}_{round(lat, 4):.4f}"
+    raw = f"{round(lon, 5):.5f}_{round(lat, 5):.5f}"
     return "n_" + hashlib.md5(raw.encode()).hexdigest()[:10]
 
 

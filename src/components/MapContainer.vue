@@ -1,5 +1,9 @@
 ﻿<template>
-  <div ref="mapContainerRef" class="map-container"></div>
+  <div ref="mapContainerRef" class="map-container">
+    <div ref="popupOverlayRef" class="popup-overlay" :style="{ display: popupVisible ? 'block' : 'none' }">
+      <slot name="poi-popup"></slot>
+    </div>
+  </div>
 </template>
 
 <script setup>
@@ -22,6 +26,7 @@ import Circle from 'ol/style/Circle'
 import Fill from 'ol/style/Fill'
 import Stroke from 'ol/style/Stroke'
 import Text from 'ol/style/Text'
+import Overlay from 'ol/Overlay'
 import { wgs84ToWebMerc, webMercToWgs84 } from '@/utils'
 import { mockPois } from '@/data/mockPois'
 import { fetchScenicPois } from '@/api/scenicPois'
@@ -29,7 +34,10 @@ import { GEOSERVER_CONFIG } from '@/config/geoserver'
 
 const store = useGlobalStore()
 const mapContainerRef = ref(null)
+const popupOverlayRef = ref(null)
+const popupVisible = ref(false)
 let mapInstance = null
+let popupOverlay = null
 const currentClickMode = ref('click-poi')  // ✅ 默认：首页就是点POI弹便利贴；单点规划页会自己setClickMode('pick-endpoint')
 
 let poiMarkerLayer = null    // 🎯 本地 POI hitTest 载体（透明！永不画 style）
@@ -189,6 +197,15 @@ function initMap() {
     controls: [new Zoom(), new ScaleLine({ units: 'metric' })]
 })
 
+  popupOverlay = new Overlay({
+    element: popupOverlayRef.value,
+    autoPan: { animation: { duration: 250 } },
+    positioning: 'bottom-center',
+    stopEvent: true,
+    offset: [0, -10]
+  })
+  mapInstance.addOverlay(popupOverlay)
+
 // ========== 🔴 关键：填充 poiMarkerLayer（hitTest 载体） ==========
   // GeoServer WMS 是图片图层，forEachFeatureAtPixel 无法命中图片
   // 必须有本地 VectorLayer + Feature 才能实现点 POI → 弹窗
@@ -269,27 +286,31 @@ function createRemovedPoiStyle() {
 
 function registerMapClickHandlers(poiLayer) {
   mapInstance.on('click', (evt) => {
-    // ✅ 主动拦截：POI 交互层关了就不处理点击
     if (!poiLayer?.getVisible()) return
     const coordWgs = webMercToWgs84(evt.coordinate)
 
-    // 🎯 click-poi 模式：先查本地 hitTest，未命中再查 WFS
     if (currentClickMode.value === 'click-poi') {
       const hitPoi = mapInstance.forEachFeatureAtPixel(evt.pixel, f => f, { layerFilter: l => l === poiLayer })
       if (hitPoi) {
         const poiData = hitPoi.get('poiData')
-        if (poiData) emit('poi-click', poiData)
+        if (poiData) {
+          showPopupAt(poiData.lon, poiData.lat)
+          emit('poi-click', poiData)
+        }
         return
       }
-      // 本地未命中 → 查 GeoServer WFS
+      hidePopup()
       queryWfsAtPoint(coordWgs).then(feat => {
-        if (feat) emit('poi-click', feat)
+        if (feat) {
+          showPopupAt(feat.lon, feat.lat)
+          emit('poi-click', feat)
+        }
       })
       return
     }
 
-    // 📍 pick-endpoint 模式：拾取起终点
     if (currentClickMode.value === 'pick-endpoint') {
+      hidePopup()
       handleEndpointPick(coordWgs)
       return
     }
@@ -827,6 +848,17 @@ function setLayerVisible(layerId, visible) {
   }
 }
 
+function showPopupAt(lon, lat) {
+  if (!popupOverlay) return
+  const coordMerc = wgs84ToWebMerc([lon, lat])
+  popupOverlay.setPosition(coordMerc)
+  popupVisible.value = true
+}
+function hidePopup() {
+  popupVisible.value = false
+  popupOverlay?.setPosition(undefined)
+}
+
 defineExpose({
   resetView,
   setClickMode,
@@ -845,7 +877,9 @@ defineExpose({
   // 🆕 多景点规划 waypoint marker
   renderPlanPoiMarkers, clearPlanPoiMarkers,
   // 🆕 RouteSummary 分段点击联动（高亮 + 清除）
-  highlightRouteSegment, clearRouteSegmentHighlight
+  highlightRouteSegment, clearRouteSegmentHighlight,
+  // 🆕 地图点位 Overlay 弹窗
+  showPopupAt, hidePopup
 })
 </script>
 
@@ -855,5 +889,12 @@ defineExpose({
   position: relative;   /* ✅ OpenLayers 需要 relative 定位基准 */
   overflow: hidden;     /* ✅ 防止地图瓦片溢出挤压侧边 */
   /* ❌ 不要加 padding / border / margin —— 任何外层装饰由父容器承担 */
+}
+
+.popup-overlay {
+  position: absolute;
+  transform: translate(-50%, -100%);
+  pointer-events: auto;
+  z-index: 1000;
 }
 </style>

@@ -57,3 +57,42 @@ CREATE TABLE metro_line (
     geom          GEOMETRY(LineString, 4326)
 );
 CREATE INDEX idx_metro_line_geom ON metro_line USING GIST (geom);
+
+-- 创建景点表，包含空间几何字段
+CREATE TABLE public.scenic_spot (
+    id SERIAL PRIMARY KEY,
+    name VARCHAR(100) NOT NULL,
+    address VARCHAR(255),
+    type VARCHAR(100),
+    lon FLOAT,
+    lat FLOAT,
+    intro TEXT,
+    image_url VARCHAR(500),
+    open_time VARCHAR(100),
+    ticket_price VARCHAR(50),
+    -- 这里的 geom 是空间字段，类型为 Point，坐标系为 WGS84 (SRID 4326)
+    geom geometry(Point, 4326)
+);
+-- 给空间字段建一个空间索引，提高查询速度
+CREATE INDEX idx_scenic_spot_geom ON public.scenic_spot USING gist (geom);
+
+-- 先开启postgis扩展
+CREATE EXTENSION IF NOT EXISTS postgis;
+
+DROP TABLE IF EXISTS public.scenic_spot;
+
+CREATE TABLE public.scenic_spot (
+    id INTEGER PRIMARY KEY,   -- 使用csv自带id
+    name TEXT NOT NULL,
+    address TEXT,
+    type TEXT,
+    lon DOUBLE PRECISION,
+    lat DOUBLE PRECISION,
+    intro TEXT,
+    image_url TEXT,
+    open_time TEXT,
+    ticket_price TEXT,
+    geom geometry(Point, 4326)
+);
+
+CREATE INDEX idx_scenic_spot_geom ON public.scenic_spot USING gist (geom);
