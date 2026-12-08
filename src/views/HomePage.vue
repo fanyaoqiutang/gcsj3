@@ -14,7 +14,100 @@
       <MapContainer
         ref="mapRef"
         @poi-click="onPoiClick"
-      />
+      >
+        <template #poi-popup>
+          <div v-if="currentPoi" class="poi-popup-bubble sticky-card">
+            <!-- 悬浮按钮 -->
+            <button class="popup-close" @click="closePopup">✕</button>
+            <button class="tts-btn" :class="{ speaking: ttsSpeaking }"
+              :title="ttsSpeaking ? '⏹️ 停止播报' : '🔊 朗读景点介绍'"
+              @click="toggleSpeakPoi">
+              {{ ttsSpeaking ? '⏹️' : '🔊' }}
+            </button>
+
+            <!-- 头部：缩略图 + 文字 -->
+            <div class="poi-header">
+              <img v-if="currentPoi.imageUrl" :src="currentPoi.imageUrl" class="poi-thumb" />
+              <div class="poi-header-text">
+                <h3 class="poi-name">{{ currentPoi.name }}</h3>
+                <div class="poi-meta">
+                  <span v-if="currentPoi.type" class="poi-tag">{{ currentPoi.type }}</span>
+                  <span v-if="currentPoi.openTime" class="poi-meta-item">🕐{{ currentPoi.openTime }}</span>
+                  <span v-if="currentPoi.ticketPrice" class="poi-meta-item">🎫{{ currentPoi.ticketPrice }}</span>
+                </div>
+              </div>
+            </div>
+
+            <p v-if="currentPoi.address" class="poi-addr">📍 {{ currentPoi.address }}</p>
+
+            <p
+              v-if="currentPoi.description"
+              class="poi-desc" :class="{ expanded: descExpanded }"
+              @click="descExpanded = !descExpanded">
+              {{ currentPoi.description }}
+              <span class="desc-toggle">{{ descExpanded ? '收起' : '展开' }}</span>
+            </p>
+
+            <!-- 🤖 AI 推荐助手（默认折叠） -->
+            <div class="ai-recommend" :class="{ collapsed: aiCollapsed }">
+              <div class="ai-header" @click="aiCollapsed = !aiCollapsed">
+                <span class="ai-title">🤖 AI 旅游助手</span>
+                <span class="ai-toggle">{{ aiCollapsed ? '▼' : '▲' }}</span>
+              </div>
+              <div v-show="!aiCollapsed">
+                <!-- 对话输入框（仅 agent 模式） -->
+                <div v-if="aiMode === 'agent'" class="ai-chat-input">
+                  <input v-model="userHint" class="ai-chat-text" type="text"
+                    placeholder="告诉我你的偏好，如'适合老人'、'拍照好看'..."
+                    @keyup.enter="sendHint" />
+                  <button class="ai-chat-send" @click="sendHint" :disabled="aiLoading">问</button>
+                </div>
+
+                <div class="ai-tabs">
+                  <button class="ai-tab" :class="{ active: aiMode === 'agent' }" @click.stop="switchMode('agent')">✨ 智能</button>
+                  <button class="ai-tab" :class="{ active: aiMode === 'similar' }" @click.stop="switchMode('similar')">🏷️ 同类</button>
+                  <button class="ai-tab" :class="{ active: aiMode === 'nearby' }" @click.stop="switchMode('nearby')">📍 附近</button>
+                </div>
+
+                <!-- 对话历史气泡 -->
+                <div v-if="chatHistory.length" class="ai-chat-log">
+                  <div v-for="(m, i) in chatHistory" :key="i" class="ai-msg" :class="m.role">
+                    <span v-if="m.role === 'user'" class="ai-msg-icon">🧑</span>
+                    <span class="ai-msg-text">{{ m.text }}</span>
+                    <span v-if="m.role === 'ai'" class="ai-msg-icon">🤖</span>
+                  </div>
+                </div>
+
+                <div v-if="aiReasons.length && aiMode === 'agent' && !chatHistory.length" class="ai-reasons">
+                  <span v-for="(r, i) in aiReasons" :key="i" class="ai-reason-chip">💡 {{ r }}</span>
+                </div>
+                <div v-if="aiLoading" class="ai-loading">⏳ AI 检索中...</div>
+                <div v-else-if="aiError" class="ai-empty">{{ aiError }}</div>
+                <div v-else-if="recommendList.length === 0" class="ai-empty">
+                  {{ aiMode === 'agent' ? 'AI 暂无推荐' : aiMode === 'similar' ? '暂无同分类' : '附近无其他景点' }}
+                </div>
+                <div v-else class="ai-list">
+                  <div
+                    v-for="p in recommendList"
+                    :key="p.id"
+                    class="ai-item"
+                    @click="switchToPoi(p)">
+                    <span class="ai-item-icon">●</span>
+                    <span class="ai-item-name">{{ p.name }}</span>
+                    <span v-if="p.distanceM" class="ai-item-dist">
+                      {{ p.distanceM < 1000 ? Math.round(p.distanceM) + 'm' : (p.distanceM / 1000).toFixed(1) + 'km' }}
+                    </span>
+                    <span v-else-if="p.type" class="ai-item-type">{{ p.type }}</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <button class="btn-primary popup-join" @click="handleJoinPlan()">📍 加入规划</button>
+            <div class="popup-tail"></div>
+          </div>
+        </template>
+      </MapContainer>
 
       <!-- ========== 悬浮控件层（全部 absolute 脱离文档流） ========== -->
 
@@ -84,32 +177,12 @@
         <div class="welcome-tip">💡 开启右上角「🛠️调试」进入开发者页</div>
       </div>
 
-      <!-- ④ POI 便利贴弹窗（右下，点击地图上的红色点位后弹出） -->
-      <div v-if="showPoiPopup" class="poi-popup sticky-card">
-        <button class="popup-close" @click="showPoiPopup=false">✕</button>
-        <img v-if="currentPoi?.imageUrl" :src="currentPoi.imageUrl" class="poi-img" />
-        <div class="poi-title-row">
-          <h3>{{ currentPoi?.name }}</h3>
-          <button class="tts-btn" :class="{ speaking: ttsSpeaking }"
-            :title="ttsSpeaking ? '⏹️ 停止播报' : '🔊 朗读景点介绍'"
-            @click="toggleSpeakPoi">
-            {{ ttsSpeaking ? '⏹️' : '🔊' }}
-          </button>
-        </div>
-        <p class="poi-desc">{{ currentPoi?.description }}</p>
-        <div class="poi-meta">
-          <span>👥 人流 {{ currentPoi?.crowdIndex }}/5</span>
-          <span>⏱️ 停留 {{ currentPoi?.stayDuration }}min</span>
-        </div>
-        <button class="btn-primary popup-join" @click="handleJoinPlan()">📍 加入规划</button>
-      </div>
-
     </div>
   </div>
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, watch, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import MapContainer from '@/components/MapContainer.vue'
 import TreasureRoutes from '@/components/TreasureRoutes.vue'
@@ -143,7 +216,6 @@ const store = useGlobalStore()
 const mapRef = ref(null)
 
 const layers = ref({ walkRoad: true, metroLine: true, metroStation: true, scenicPoint: true, poi: true })
-const showPoiPopup = ref(false)
 const currentPoi = ref(null)
 
 const homeTabs = [
@@ -160,11 +232,106 @@ onMounted(() => {
   mapRef.value?.setClickMode?.('click-poi')
 })
 
-// ========== POI 点击事件 ==========
+// ========== POI 点击事件（Overlay 显示由 MapContainer 自动处理） ==========
 function onPoiClick(poiData) {
   currentPoi.value = poiData
-  showPoiPopup.value = true
 }
+function closePopup() {
+  currentPoi.value = null
+  recommendList.value = []
+  aiReasons.value = []
+  pickReasons.value = {}
+  mapRef.value?.hidePopup?.()
+}
+
+// ========== 🤖 AI 推荐助手 ==========
+const aiMode = ref('agent')
+const recommendList = ref([])
+const aiReasons = ref([])
+const pickReasons = ref({})
+const aiLoading = ref(false)
+const aiError = ref('')
+const descExpanded = ref(false)
+const aiCollapsed = ref(true)
+const userHint = ref('')
+const chatHistory = ref(JSON.parse(localStorage.getItem('aiChat') || '[]'))
+
+function switchMode(mode) {
+  aiMode.value = mode
+  if (mode !== 'agent') chatHistory.value = []
+  fetchRecommend()
+}
+
+function sendHint() {
+  const hint = userHint.value.trim()
+  if (!hint || aiLoading.value) return
+  chatHistory.value.push({ role: 'user', text: hint })
+  userHint.value = ''
+  localStorage.setItem('aiChat', JSON.stringify(chatHistory.value))
+  fetchRecommend(hint)
+}
+
+async function fetchRecommend(hint = '') {
+  if (!currentPoi.value) return
+  aiLoading.value = true
+  aiError.value = ''
+  recommendList.value = []
+  aiReasons.value = []
+  pickReasons.value = {}
+  try {
+    const poiId = currentPoi.value.rawId || currentPoi.value.id
+    let url = ''
+    if (aiMode.value === 'agent') {
+      url = `/api/recommend/agent?id=${poiId}&hint=${encodeURIComponent(hint)}`
+    } else if (aiMode.value === 'similar') {
+      url = `/api/recommend/similar?id=${poiId}&limit=5`
+    } else {
+      url = `/api/recommend/nearby?id=${poiId}&radius=5000&limit=5`
+    }
+    const res = await fetch(url)
+    const data = await res.json()
+    if (aiMode.value === 'agent') {
+      recommendList.value = data.picks || []
+      aiReasons.value = data.reasons || []
+      pickReasons.value = data.pickReasons || {}
+      if (hint && (data.reasons?.length || data.picks?.length)) {
+        const reply = data.reasons?.length
+          ? data.reasons.join('；')
+          : '为你找到以下推荐：'
+        chatHistory.value.push({ role: 'ai', text: reply })
+        localStorage.setItem('aiChat', JSON.stringify(chatHistory.value))
+      }
+    } else {
+      recommendList.value = Array.isArray(data) ? data : []
+    }
+  } catch (e) {
+    aiError.value = '推荐服务暂不可用'
+  } finally {
+    aiLoading.value = false
+  }
+}
+
+function switchToPoi(p) {
+  currentPoi.value = {
+    id: p.id,
+    rawId: p.id,
+    name: p.name,
+    type: p.type,
+    address: p.address,
+    description: p.description,
+    imageUrl: p.imageUrl,
+    openTime: p.openTime,
+    ticketPrice: p.ticketPrice,
+    lon: p.lon,
+    lat: p.lat
+  }
+  if (p.lon && p.lat) mapRef.value?.showPopupAt?.(p.lon, p.lat)
+  fetchRecommend()
+}
+
+watch(currentPoi, (val) => {
+  if (val) fetchRecommend()
+})
 
 // ========== 图层显隐控制（MapContainer 已 defineExpose setLayerVisible） ==========
 function toggleLayer(layerId, visible) {
@@ -173,14 +340,13 @@ function toggleLayer(layerId, visible) {
 
 // ========== 复位视图 ==========
 function resetView() {
-  showPoiPopup.value = false
+  closePopup()
   mapRef.value?.resetView?.()
 }
 
 // ========== 🔄 刷新：清空状态 + 重置视图 + 关闭弹窗 ==========
 function handleRefresh() {
-  showPoiPopup.value = false
-  currentPoi.value = null
+  closePopup()
   store.clearEndpoints?.()
   store.clearMultiPoi?.()
   store.setCurrentHomeTab('layer')
@@ -191,13 +357,12 @@ function handleRefresh() {
 // ========== 加入规划（设为起点 + 跳转单点规划页） ==========
 function handleJoinPlan() {
   if (!currentPoi.value) return
-  // 🔴 传完整 POI 对象 { name, lon, lat }，不是纯数组
   store.setSelectedStart({
     name: currentPoi.value.name,
     lon:  currentPoi.value.lon,
     lat:  currentPoi.value.lat
   })
-  showPoiPopup.value = false
+  closePopup()
   router.push({ path: '/point-plan' })
 }
 </script>
@@ -309,41 +474,196 @@ function handleJoinPlan() {
   margin:0;
 }
 
-/* ④ POI 便利贴弹窗 —— 右下 */
-.poi-popup {
-  position:absolute; bottom:16px; right:16px;
-  width:280px; z-index:20;
-  padding:14px;
+/* ④ POI 气泡弹窗 —— 跟随地图点位 Overlay */
+.poi-popup-bubble {
+  position: relative;
+  width: 260px;
+  padding: 12px 12px 14px;
+  max-height: 480px;
+  overflow-y: auto;
+  animation: bubble-in 0.22s cubic-bezier(.2,.9,.3,1.2);
+}
+@keyframes bubble-in {
+  from { opacity: 0; transform: translateY(10px) scale(0.96); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
+}
+.popup-tail {
+  position: absolute;
+  bottom: -7px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 0; height: 0;
+  border-left: 7px solid transparent;
+  border-right: 7px solid transparent;
+  border-top: 7px solid var(--color-card, #fff);
+  filter: drop-shadow(0 2px 2px rgba(0,0,0,0.12));
 }
 .popup-close {
-  position:absolute; top:6px; right:8px;
-  border:none; background:transparent;
-  cursor:pointer; font-size:14px; color:#aaa;
+  position: absolute; top: 5px; right: 6px;
+  width: 22px; height: 22px; border-radius: 50%;
+  border: none; background: rgba(0,0,0,0.04);
+  cursor: pointer; font-size: 12px; color: #888;
+  display: flex; align-items: center; justify-content: center;
+  transition: all 0.15s; z-index: 2;
 }
-.popup-close:hover { color:#e74c3c; }
-.poi-img {
-  width:100%; height:120px; object-fit:cover;
-  border-radius:2px; margin-bottom:6px;
-}
-.poi-title-row {
-  display:flex; align-items:center; justify-content:space-between;
-  margin:4px 0 6px;
-}
-.poi-title-row h3 { margin:0; }
+.popup-close:hover { background: #e74c3c; color: #fff; }
 .tts-btn {
-  width:26px; height:26px; border-radius:50%;
-  border:1px solid var(--color-primary, #c44536);
-  background:#fff; cursor:pointer; font-size:12px;
-  display:flex; align-items:center; justify-content:center;
-  transition:all 0.15s;
+  position: absolute; top: 5px; right: 32px;
+  width: 22px; height: 22px; border-radius: 50%;
+  border: 1px solid rgba(196,69,54,0.4);
+  background: #fff; cursor: pointer; font-size: 11px;
+  display: flex; align-items: center; justify-content: center;
+  transition: all 0.15s; z-index: 2;
 }
-.tts-btn:hover { background:var(--color-primary, #c44536); color:#fff; }
+.tts-btn:hover { background: var(--color-primary, #c44536); color: #fff; }
 .tts-btn.speaking {
-  background:var(--color-primary, #c44536); color:#fff;
+  background: var(--color-primary, #c44536); color: #fff;
   animation: tts-breathe 1.4s ease-in-out infinite;
 }
 @keyframes tts-breathe {
   0%,100% { transform:scale(1); }
-  50%     { transform:scale(1.12); }
+  50%     { transform:scale(1.15); }
 }
+.poi-header {
+  display: flex; gap: 10px; margin-bottom: 6px;
+}
+.poi-thumb {
+  width: 64px; height: 64px; object-fit: cover;
+  border-radius: 6px; flex-shrink: 0; background: #f0ebe3;
+}
+.poi-header-text { flex: 1; min-width: 0; padding-right: 44px; }
+.poi-name {
+  margin: 0 0 4px; font-size: 15px; font-weight: 700;
+  color: var(--color-text, #333); line-height: 1.25;
+  display: -webkit-box;
+  -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.poi-meta { display: flex; flex-wrap: wrap; gap: 3px; }
+.poi-tag {
+  font-size: 10px; font-weight: 600;
+  color: var(--color-primary, #c44536);
+  background: rgba(196,69,54,0.1); border-radius: 8px; padding: 1px 7px;
+}
+.poi-meta-item {
+  font-size: 10px; color: #8b7355;
+  background: #f5ebe0; border-radius: 6px; padding: 1px 6px;
+}
+.poi-addr {
+  font-size: 11px; color: #7a6a54; line-height: 1.4;
+  margin: 0 0 4px;
+  display: -webkit-box;
+  -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden;
+}
+.poi-desc {
+  font-size: 12px; color: #555; line-height: 1.55;
+  margin: 0 0 8px; cursor: pointer;
+  display: -webkit-box;
+  -webkit-line-clamp: 3; -webkit-box-orient: vertical;
+  overflow: hidden; transition: all 0.2s;
+}
+.poi-desc.expanded { -webkit-line-clamp: unset; }
+.desc-toggle {
+  color: var(--color-primary, #c44536);
+  font-size: 11px; font-weight: 600; margin-left: 2px;
+}
+/* ========== AI ========== */
+.ai-recommend {
+  margin: 6px 0 8px;
+  border: 1px dashed #e0c9a6; border-radius: 8px;
+  padding: 8px 10px;
+  background: linear-gradient(135deg, #fffaf0 0%, #fdf6e3 100%);
+}
+.ai-recommend.collapsed { padding-bottom: 6px; }
+.ai-header {
+  display: flex; align-items: center; justify-content: space-between;
+  cursor: pointer; user-select: none;
+}
+.ai-title { font-size: 12px; font-weight: 700; color: #c44536; }
+.ai-toggle { font-size: 10px; color: #b89968; }
+.ai-tabs { display: flex; gap: 4px; margin-top: 6px; }
+.ai-tab {
+  flex: 1; padding: 3px 4px; font-size: 10.5px;
+  border: 1px solid #e0d0b8; border-radius: 4px;
+  background: #fff; color: #7a6a54;
+  cursor: pointer; transition: all 0.12s;
+}
+.ai-tab:hover { border-color: #c44536; color: #c44536; }
+.ai-tab.active { background: #c44536; color: #fff; border-color: #c44536; }
+.ai-reasons { display: flex; flex-wrap: wrap; gap: 3px; margin: 5px 0; }
+.ai-reason-chip {
+  font-size: 10px; color: #8b7355;
+  background: rgba(196,69,54,0.06);
+  border-radius: 6px; padding: 1px 6px;
+}
+.ai-list { display: flex; flex-direction: column; gap: 2px; }
+.ai-item {
+  display: flex; align-items: center; gap: 5px;
+  padding: 4px 6px; border-radius: 4px;
+  cursor: pointer; transition: background 0.12s;
+}
+.ai-item:hover { background: rgba(196,69,54,0.08); }
+.ai-item-icon { font-size: 8px; color: #c44536; flex-shrink: 0; }
+.ai-item-name {
+  flex: 1; font-size: 11.5px; color: #333;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ai-item-dist {
+  font-size: 10px; color: #c44536; font-weight: 600;
+  background: rgba(196,69,54,0.1);
+  padding: 0 5px; border-radius: 7px; flex-shrink: 0;
+}
+.ai-item-type {
+  font-size: 10px; color: #8b7355;
+  background: #f5ebe0; padding: 0 5px; border-radius: 7px; flex-shrink: 0;
+}
+.ai-loading, .ai-empty {
+  font-size: 10.5px; color: #999; padding: 5px 0; text-align: center;
+}
+/* ===== 对话输入框 + 气泡 ===== */
+.ai-chat-input {
+  display: flex; gap: 4px; margin-bottom: 6px;
+}
+.ai-chat-text {
+  flex: 1; padding: 5px 8px;
+  font-size: 11px; color: #333;
+  border: 1px solid #e0d0b8; border-radius: 4px;
+  background: #fff;
+  outline: none; transition: border-color 0.15s;
+}
+.ai-chat-text:focus { border-color: #c44536; }
+.ai-chat-text::placeholder { color: #b89968; font-size: 10px; }
+.ai-chat-send {
+  padding: 5px 10px; font-size: 11px; font-weight: 600;
+  border: none; border-radius: 4px;
+  background: #c44536; color: #fff;
+  cursor: pointer; transition: background 0.12s;
+}
+.ai-chat-send:hover:not(:disabled) { background: #a8382b; }
+.ai-chat-send:disabled { background: #d4b896; cursor: not-allowed; }
+
+.ai-chat-log {
+  display: flex; flex-direction: column; gap: 4px; margin-bottom: 6px;
+  max-height: 120px; overflow-y: auto;
+}
+.ai-msg {
+  display: flex; align-items: flex-start; gap: 4px;
+  font-size: 11px; line-height: 1.45;
+}
+.ai-msg.user { justify-content: flex-end; }
+.ai-msg.user .ai-msg-text {
+  background: #c44536; color: #fff;
+  border-radius: 8px 2px 8px 8px;
+}
+.ai-msg.ai .ai-msg-text {
+  background: #f5ebe0; color: #5a4a35;
+  border-radius: 2px 8px 8px 8px;
+}
+.ai-msg-text {
+  padding: 4px 8px; max-width: 78%;
+  word-break: break-word;
+}
+.ai-msg-icon { font-size: 11px; flex-shrink: 0; padding-top: 2px; }
+
+.popup-join { width: 100%; padding: 7px; font-size: 13px; margin-top: 2px; }
 </style>

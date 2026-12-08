@@ -24,13 +24,17 @@ let _cachedPromise = null
 export function fetchScenicPois() {
   if (_cachedPromise) return _cachedPromise
   _cachedPromise = _fetchFlaskPois()
-    .catch(err => {
-      console.warn('[scenicPois] Flask /api/poi/list 失败，尝试 GeoServer WFS：', err?.message)
-      return _fetchWfsScenicPois()
+    .then(data => {
+      return data
     })
     .catch(err => {
-      console.warn('[scenicPois] WFS 也失败，降级 mockPois：', err?.message)
-      return mockPois
+      _cachedPromise = null
+      console.warn('[scenicPois] Flask /api/poi/list 失败，尝试 GeoServer WFS：', err?.message)
+      return _fetchWfsScenicPois()
+        .catch(err2 => {
+          console.warn('[scenicPois] WFS 也失败，降级 mockPois：', err2?.message)
+          return mockPois
+        })
     })
   return _cachedPromise
 }
@@ -51,20 +55,23 @@ function _fetchFlaskPois() {
     })
 }
 
-/** Flask /api/poi 字段 → 项目 POI 标准结构 */
+/** Flask /api/poi 字段 → 项目 POI 标准结构（scenic_spot 新表） */
 function _flaskPoiToProject(r, idx) {
   return {
-    id: r.gid ? `poi_flask_${r.gid}` : `poi_flask_${idx}`,
+    id: r.id ? `poi_flask_${r.id}` : `poi_flask_${idx}`,
+    rawId: r.id,
     name: r.name || `景点${idx + 1}`,
-    category: _normalizeCategory(r.category),
-    type: r.category || '',
-    address: r.intro || '',
-    stayDuration: Number(r.stay_min || 60),
-    crowdIndex: Math.min(5, Math.max(1, Number(r.flow_index || 3))),
+    category: _normalizeCategory(r.type),
+    type: r.type || '',
+    address: r.address || '',
+    stayDuration: 60,
+    crowdIndex: 3,
     lon: Number(r.lon),
     lat: Number(r.lat),
     imageUrl: r.image_url || null,
-    description: r.intro || ''
+    description: r.intro || '',
+    openTime: r.open_time || '',
+    ticketPrice: r.ticket_price || ''
   }
 }
 
@@ -117,14 +124,16 @@ function _featureToPoi(f, idx) {
     id: `poi_gs_${f.id || idx}`,
     name,
     category: normalizedCategory,
-    type,           // ✅ 朗读用的原始类型名称（如「古迹」「小吃」）
-    address,        // ✅ 朗读/展示用的地址
+    type,
+    address,
     stayDuration,
     crowdIndex: Math.min(5, Math.max(1, crowdIndex)),
     lon,
     lat,
     imageUrl,
-    description
+    description,
+    openTime: props['开放时间'] ?? props['open_time'] ?? props['openTime'] ?? '',
+    ticketPrice: props['门票'] ?? props['ticket_price'] ?? props['ticketPrice'] ?? ''
   }
 }
 
