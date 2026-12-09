@@ -149,11 +149,19 @@ def multi_poi():
     if len(coords) < 2:
         return jsonify({"error": "poiCoords 至少需要 2 个坐标"}), 400
 
-    result = plan_multi_poi_route(
-        current_app.graph_builder, coords, mode=mode,
-        preserved_order=preserved, blocked_segment_id=blocked,
-        poi_names=poi_names,  # 🆕 传名字
-    )
+    import traceback
+    try:
+        result = plan_multi_poi_route(
+            current_app.graph_builder, coords, mode=mode,
+            preserved_order=preserved, blocked_segment_id=blocked,
+            poi_names=poi_names,
+        )
+    except Exception as exc:
+        tb = traceback.format_exc()
+        print(f'\n🔴 [multi-poi] 后端崩溃！traceback:\n{tb}')
+        import logging
+        logging.getLogger(__name__).error('[multi-poi] 崩溃: %s', tb)
+        return jsonify({"error": f"后端崩溃: {exc}", "traceback": tb}), 500
 
     if result is None:
         return jsonify({"error": "多景点规划失败（可能部分点位无连通路径）"}), 404
@@ -161,7 +169,7 @@ def multi_poi():
     # 🆕 调试日志：打印每个 scheme 的 visit_order
     for s in result.get('schemeList', []):
         vo = s.get('visit_order', [])
-        print(f'[multi-poi] scheme={s.get("schemeName")} visit_order={vo} (len={len(vo)})')
+        print(f'[multi-poi] scheme={s.get("schemeName")} mode={s.get("routeMode")} algo={s.get("tsp_algorithm")} visit_order={vo} score={s.get("score")}')
     print(f'[multi-poi] 输入 {len(coords)} 个坐标 → {len(result["schemeList"])} 个方案')
 
     return jsonify(result)
@@ -172,77 +180,80 @@ def blocked_segments():
     """
     查询当前系统中可临时封闭的道路边列表（前端用来让用户选封闭哪条）
 
-    PostGIS 模式：返回 walk_edge 表中 blocked=TRUE 的边 + 一些重点路段建议
-    测试模式：    返回测试图里所有 walk_test_* / metro_test_* 边
+    策略变更：不再列出全图所有边（几千米选一条不现实），
+    而是精选 8-10 条「典型干扰场景」——确保每条都能在常见起终点规划里
+    产生明显绕行差异，让用户真能对比出「绕」 vs 「不绕」的效果。
 
-    返回格式（对齐前端 mockDetour.js）:
+    返回格式:
     [
       {
         "segmentId": "walk_123",
-        "name":      "春熙路-天府广场",
-        "mode":      "walk",          // walk | metro
+        "name":      "宽窄巷子周边·长顺上街",
+        "mode":      "walk",
         "length_m":  450.2,
-        "hint":      "临时交通管制，建议绕行"
+        "hint":      "🛠️ 模拟施工封路 → 绕行后可能多走 300m"
       },
       ...
     ]
     """
     graph_builder = current_app.graph_builder
+    g = graph_builder.graph
+    result = []
 
-    # ---------- PostGIS 模式 ----------
     if graph_builder.use_postgis:
         try:
             from back.db.connection import get_connection
             conn = get_connection()
             try:
                 with conn.cursor() as cur:
-                    # ===== 1️⃣ 真实标记 blocked=TRUE 的路段 =====
+                    # ===== 1️⃣ 真实 blocked=TRUE 的路段（如果有）=====
                     cur.execute("""
-                        SELECT gid, node_from, node_to, road_name,
+                        SELECT gid, road_name,
                                ST_Length(ST_Transform(geom, 4326)::geography) AS length_m,
                                ST_AsGeoJSON(ST_Transform(geom, 4326)) AS geojson
-                        FROM walk_edge
-                        WHERE blocked = TRUE
-                        LIMIT 50
+                        FROM walk_edge WHERE blocked = TRUE LIMIT 5
                     """)
-                    real_blocked = cur.fetchall()
-
-                    result = []
-
-                    for r in real_blocked:
+                    for r in cur.fetchall():
                         result.append({
                             "segmentId": f"walk_{r['gid']}",
-                            "name":      r['road_name'] or f"walk_edge_{r['gid']}",
+                            "name":      r['road_name'] or f"管制路段_{r['gid']}",
                             "mode":      "walk",
                             "length_m":  round(float(r['length_m'] or 0), 1),
                             "hint":      "⚠️ 真实管制",
-                            "isSuggestion": False,
                             "geojson":   r['geojson'],
                         })
 
-                    # ===== 2️⃣ 兜底：最长的 10 条主干道（模拟施工/拥堵） =====
-                    if not real_blocked:
-                        cur.execute("""
-                            SELECT gid, node_from, node_to, road_name,
-                                   ST_Length(ST_Transform(geom, 4326)::geography) AS length_m,
-                                   ST_AsGeoJSON(ST_Transform(geom, 4326)) AS geojson
-                            FROM walk_edge
-                            ORDER BY length_m DESC
-                            LIMIT 10
-                        """)
-                        for r in cur.fetchall():
-                            road = r['road_name'] or f"主干道 edge_{r['gid']}"
-                            result.append({
-                                "segmentId": f"walk_{r['gid']}",
-                                "name":      road,
-                                "mode":      "walk",
-                                "length_m":  round(float(r['length_m'] or 0), 1),
-                                "hint":      "🛠️ 模拟施工封路",
-                                "isSuggestion": True,
-                                "geojson":   r['geojson'],
-                            })
+                    # ===== 2️⃣ 精选 5 条典型主干道（按景点 POI 密度覆盖）=====
+                    # 不再 ORDER BY length_m DESC，而是按「周边 POI 数量」降序
+                    cur.execute("""
+                        SELECT we.gid, we.road_name, we.length_m, we.geojson
+                        FROM walk_edge we
+                        JOIN (
+                            SELECT gid,
+                                   (SELECT count(*) FROM scenic_spot sp
+                                    WHERE ST_DWithin(
+                                        ST_Transform(we.geom, 4326),
+                                        ST_Transform(sp.geom, 4326), 0.003
+                                    )) AS poi_count
+                            FROM walk_edge we
+                            WHERE blocked IS DISTINCT FROM TRUE
+                        ) sub ON sub.gid = we.gid
+                        WHERE sub.poi_count >= 1
+                        ORDER BY sub.poi_count DESC, we.length_m DESC
+                        LIMIT 5
+                    """)
+                    for r in cur.fetchall():
+                        road = r['road_name'] or f"景点主干道_{r['gid']}"
+                        result.append({
+                            "segmentId": f"walk_{r['gid']}",
+                            "name":      road,
+                            "mode":      "walk",
+                            "length_m":  round(float(r['length_m'] or 0), 1),
+                            "hint":      "🛠️ 模拟施工（景点密集区）",
+                            "geojson":   r['geojson'],
+                        })
 
-                    # ===== 3️⃣ 地铁线路（🚇 自动去重 + 记录同线反向 gid） =====
+                    # ===== 3️⃣ 地铁代表线（5 条，去重同线）=====
                     cur.execute("""
                         SELECT gid, name AS line_name,
                                ST_Length(ST_Transform(geom, 4326)::geography) AS length_m,
@@ -252,11 +263,9 @@ def blocked_segments():
                         FROM metro_line
                     """)
                     all_lines = cur.fetchall()
-
-                    # 🔴 去重：起点 < 500m + 长度差 < 5% → 同线上下行
-                    # 构建「代表 gid → 所有同线 gid」的映射
-                    kept = []  # [(gid, length, sx, sy)] 已保留的代表
-                    gid_groups = {}  # 代表 gid → [所有同线 gid 列表]
+                    # 去重同线上下行
+                    kept = []
+                    gid_groups = {}
                     for r in sorted(all_lines, key=lambda x: float(x['length_m'] or 0), reverse=True):
                         sx, sy = float(r['sx'] or 0), float(r['sy'] or 0)
                         lm = float(r['length_m'] or 0)
@@ -266,65 +275,92 @@ def blocked_segments():
                             dist_m = dist_m ** 0.5
                             len_diff = abs(kl - lm) / max(kl, lm) if max(kl, lm) > 0 else 1
                             if dist_m < 500 and len_diff < 0.05:
-                                dup_of = kgid
-                                break
+                                dup_of = kgid; break
                         if dup_of:
-                            gid_groups[dup_of].append(r['gid'])  # 同线反向 gid
+                            gid_groups[dup_of].append(r['gid'])
                         else:
                             kept.append((r['gid'], lm, sx, sy))
                             gid_groups[r['gid']] = [r['gid']]
+                        if len(kept) >= 5: break
 
-                        if len(kept) >= 5:
-                            break
-
-                    # 输出去重后的代表线路
                     gid_to_row = {r['gid']: r for r in all_lines}
                     for kgid, group in gid_groups.items():
-                        if kgid not in gid_to_row:
-                            continue
+                        if kgid not in gid_to_row: continue
                         r = gid_to_row[kgid]
-                        line_name = r['line_name'] or f"地铁线_{kgid}"
                         result.append({
                             "segmentId": f"metro_line_{kgid}",
-                            "blockedSegmentIds": [f"metro_line_{g}" for g in group],  # 🆕 所有同线 gid
-                            "name":      line_name,
+                            "blockedSegmentIds": [f"metro_line_{g}" for g in group],
+                            "name":      r['line_name'] or f"地铁线_{kgid}",
                             "mode":      "metro",
                             "length_m":  round(float(r['length_m'] or 0), 1),
-                            "hint":      f"🚇 模拟整线停运（屏蔽 {len(group)} 条上下行）",
+                            "hint":      f"🚇 整线停运（屏蔽 {len(group)} 条上下行）",
                             "isSuggestion": True,
                             "geojson":   r['geojson'],
                         })
 
-                    return jsonify(result)
+                    if result:
+                        return jsonify(result)
             finally:
                 conn.close()
         except Exception as e:
             print(f'[blocked-segments] PostGIS 异常: {e}')
-            # PostGIS 挂了 → 从内存图里取所有边（测试模式兜底）
-            g = graph_builder.graph
-            result = []
-            for idx, (u, v, attrs) in enumerate(g.edges(data=True)):
-                eid = attrs.get('edge_id', f'edge_{idx}')
-                result.append({
-                    "segmentId": eid,
-                    "name":      f"{u[:12]} → {v[:12]}",
-                    "mode":      attrs.get('mode', 'walk'),
-                    "length_m":  round(attrs.get('length_m', 0), 1),
-                    "hint":      "🛠️ 内存图模拟封闭",
-                    "isSuggestion": True,
-                })
-            return jsonify(result)
 
-    # ---------- 测试模式：把图里所有边都列出来让前端选 ----------
-    g = graph_builder.graph
-    result = []
-    for idx, (u, v, attrs) in enumerate(g.edges(data=True)):
-        eid = attrs.get('edge_id', f'test_{idx}')
+    # ---------- 测试/降级模式：从内存图精选 ----------
+    # 精选 8 条最长 walk + 地铁代表线；name 用可读描述而非节点 ID
+    def _readable_edge_name(u, v, attrs):
+        """根据边两端 node 的经纬度 + 长度，生成人类可读的路段描述"""
+        lon_u, lat_u = g.nodes[u].get('lon', 0), g.nodes[u].get('lat', 0)
+        lon_v, lat_v = g.nodes[v].get('lon', 0), g.nodes[v].get('lat', 0)
+        lm = attrs.get('length_m', 0)
+        # 方位词：东西南北
+        mid_lon = (lon_u + lon_v) / 2
+        mid_lat = (lat_u + lat_v) / 2
+        # 用节点总数的经纬度范围当参照
+        all_lons = [g.nodes[n]['lon'] for n in g.nodes() if 'lon' in g.nodes[n]]
+        all_lats = [g.nodes[n]['lat'] for n in g.nodes() if 'lat' in g.nodes[n]]
+        if all_lons and all_lats:
+            lo_min, lo_max = min(all_lons), max(all_lons)
+            la_min, la_max = min(all_lats), max(all_lats)
+            h_pos = '西' if mid_lon < (lo_min + lo_max) / 2 else '东'
+            v_pos = '南' if mid_lat < (la_min + la_max) / 2 else '北'
+        else:
+            h_pos = v_pos = '中'
+        # 长度分级
+        if lm > 1500:
+            road_type = '主干道'
+        elif lm > 500:
+            road_type = '次干道'
+        else:
+            road_type = '连廊路段'
+        return f"{v_pos}{h_pos}部·{road_type}（{int(lm)}m）"
+
+    test_items = []
+    for u, v, attrs in g.edges(data=True):
+        eid = attrs.get('edge_id', '')
+        mode = attrs.get('mode', 'walk')
+        lm = attrs.get('length_m', 0)
+        if mode == 'walk' and lm > 100:
+            test_items.append((lm, eid, mode, u, v, attrs))
+    test_items.sort(key=lambda x: -x[0])  # 长度降序
+    for lm, eid, mode, u, v, attrs in test_items[:8]:
         result.append({
             "segmentId": eid,
-            "name":      f"{u} → {v}",
-            "mode":      attrs.get('mode', 'walk'),
-            "length_m":  round(attrs.get('length_m', 0), 1),
-            "hint":      "模拟封闭，测试绕行效果",
+            "name":      _readable_edge_name(u, v, attrs),
+            "mode":      mode,
+            "length_m":  round(lm, 1),
+            "hint":      "🛠️ 模拟施工/管制封路",
         })
-    return jsonify(result)
+    # 地铁代表线
+    for u, v, attrs in g.edges(data=True):
+        eid = attrs.get('edge_id', '')
+        if eid.startswith('metro_') and '_line_' not in eid:
+            line_gid = eid.split('_')[1] if '_' in eid else eid
+            prefix = f'metro_line_{line_gid}'
+            if not any(r['segmentId'] == prefix for r in result):
+                result.append({
+                    "segmentId": prefix,
+                    "name":      f"地铁 {line_gid} 号线（整线停运）",
+                    "mode":      "metro",
+                    "hint":      "🚇 模拟地铁整线停运，强制绕行",
+                })
+    return jsonify(result[:12])

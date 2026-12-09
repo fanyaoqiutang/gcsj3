@@ -7,17 +7,20 @@
 <template>
   <div class="trip-timeline">
 
-    <!-- 顶部方案 chip 条（当有多方案时显示） -->
-    <div v-if="allSchemes?.length > 1" class="tt-scheme-bar">
-      <div
-        v-for="s in allSchemes"
-        :key="s.schemeId"
-        class="tt-scheme-chip"
-        :class="{ active: scheme?.schemeId === s.schemeId }"
-        :style="{ borderColor: schemeColor(s.schemeId), color: schemeColor(s.schemeId) }"
-        @click="onSwitchScheme(s)"
-      >{{ s.schemeName }}</div>
-    </div>
+    <!-- 顶部方案选择条：仅算法方案（按 baseId 去重）—— 左侧已分出行方式，右侧不再切换 -->
+    <template v-if="algoOptions.length > 1">
+      <div class="tt-scheme-bar tt-scheme-row">
+        <span class="tt-scheme-label">🧠 算法</span>
+        <button
+          v-for="opt in algoOptions"
+          :key="opt.baseId"
+          class="tt-scheme-chip"
+          :class="{ active: currentBaseId === opt.baseId }"
+          :style="{ borderColor: schemeColor(opt.baseId), color: schemeColor(opt.baseId) }"
+          @click="onSwitchBase(opt.baseId)"
+        >{{ opt.label }}</button>
+      </div>
+    </template>
 
     <!-- 方案总览信息条 -->
     <div v-if="scheme" class="tt-summary">
@@ -88,8 +91,8 @@
               📍 {{ segDistance(scheme.spotList[i], scheme.spotList[i+1]) }}
             </span>
             <span class="tt-seg-mode">
-              {{ travelMode === 'metro' ? '🚇 地铁' : '🚶 步行' }}
-              <span v-if="scheme.transferCount && i < scheme.transferCount" class="transfer-tag">换</span>
+              {{ scheme?.routeMode === 'metro' ? '🚇 地铁+步行' : '🚶 步行' }}
+              <span v-if="scheme?.transferCount && i < scheme.transferCount" class="transfer-tag">换</span>
             </span>
           </div>
         </div>
@@ -136,9 +139,9 @@ let _roamPathLookup = []            // [{dist: 0, lon, lat}, {dist: 50, lon, lat
 let _roamSpotDistIdx = []           // 每个 spot 在查找表里的锚点索引（匹配 spotList[i] 的最近点）
 let _roamTotalDist = 0              // 整条路线总长度(米)
 const PATH_STEP_METERS = 50         // 折线插值步长：每 50 米一个点（越密越平滑）
-const SEG_ANIM_MS = 12000           // 🆕 每段固定动画 12 秒（不管距离，演示友好）
+const ROAM_SPEED_MPS = 35           // 🆕 演示用匀速：35 米/秒（地图动画节奏，不是真实步行）
 const STAY_MS_LONG = 1200           // 非途经点停留
-const STAY_MS_SHORT = 400           // 途经点短停留
+const STAY_MS_SHORT = 400            // 途经点短停留
 
 // 漫游进度显示文本
 const roamDisplayText = computed(() => {
@@ -196,9 +199,57 @@ function onSpotClick(spot) {
   }
 }
 
-// ========== 顶部 chip 切换方案 ==========
-function onSwitchScheme(s) {
-  store.setCurrentScheme(s.schemeId)
+// ========== 二维方案切换（baseId × routeMode） ==========
+
+// 从 schemeId 提取 baseId：'multi-A-walk' → 'multi-A'
+const BASE_ID_REGEX = /^(.+?)-(walk|metro)$/
+const currentBaseId = computed(() => {
+  const m = props.scheme?.schemeId?.match(BASE_ID_REGEX)
+  return m ? m[1] : props.scheme?.schemeId || ''
+})
+
+// 算法方案选项：按 baseId 去重
+const algoOptions = computed(() => {
+  const seen = new Map()
+  for (const s of props.allSchemes) {
+    const m = s.schemeId?.match(BASE_ID_REGEX)
+    const baseId = m ? m[1] : s.schemeId
+    if (!baseId || seen.has(baseId)) continue
+    seen.set(baseId, {
+      baseId,
+      // 从 schemeName 里剥离 ·walk / ·地铁 后缀，给用户看干净的标签
+      label: (s.schemeName || baseId)
+        .replace(/·地铁$/, '').replace(/·walk$/, '')
+        .replace(/（[^)]*）$/, '').trim()
+    })
+  }
+  return [...seen.values()]
+})
+
+// 🔴 是否同时存在 walk 和 metro 方案（决定方式选择器是否显示）
+const hasBothModes = computed(() => {
+  const modes = new Set((props.allSchemes || []).map(s => s.routeMode))
+  return modes.has('walk') && modes.has('metro')
+})
+
+// 组合 baseId + mode 定位具体 scheme
+function _findScheme(baseId, mode) {
+  const targetId = `${baseId}-${mode}`
+  return props.allSchemes.find(s => s.schemeId === targetId)
+}
+
+function onSwitchBase(baseId) {
+  // 优先沿用当前 routeMode
+  const curMode = props.scheme?.routeMode || 'walk'
+  let target = _findScheme(baseId, curMode)
+  if (!target) target = _findScheme(baseId, curMode === 'walk' ? 'metro' : 'walk')
+  if (target) store.setCurrentScheme(target.schemeId)
+}
+
+function onSwitchMode(mode) {
+  const baseId = currentBaseId.value
+  const target = _findScheme(baseId, mode)
+  if (target) store.setCurrentScheme(target.schemeId)
 }
 
 // ========== 🧭 漫游核心逻辑 ==========
@@ -236,9 +287,17 @@ function _buildPathLookupFromGeoJson(routeGeoJson) {
     console.warn('[TripTimeline] routeGeoJson 缺失，fallback 直线模式')
     return
   }
-  const coords = routeGeoJson.features[0].geometry.coordinates  // [[lon,lat], ...]
-  // haversineKm 返回 km，转米
+  let coords = routeGeoJson.features[0].geometry.coordinates.slice()  // clone
   const haversineM = (a, b) => haversineKm(a, b) * 1000
+
+  // 🆕 闭环检测：如果末点和起点距离 < 100m（后端 TSP 常返回 [A,...,A]），砍掉末端重复起点
+  if (coords.length >= 3) {
+    const closeDist = haversineM(coords[0], coords[coords.length - 1])
+    if (closeDist < 100) {
+      console.warn(`[TripTimeline] 检测到闭环路径(首尾相距 ${closeDist.toFixed(1)}m)，砍掉末端重复点`)
+      coords = coords.slice(0, -1)
+    }
+  }
 
   // 先在每条原始边上按 PATH_STEP_METERS 插值
   let cumDist = 0
@@ -249,7 +308,6 @@ function _buildPathLookupFromGeoJson(routeGeoJson) {
     const a = coords[i], b = coords[i + 1]
     const segLen = haversineM(a, b)
     if (segLen < 0.1) continue  // 极短边跳过
-    // 在这条边上插值
     while (nextStepDist <= cumDist + segLen) {
       const ratio = (nextStepDist - cumDist) / segLen
       const lon = a[0] + (b[0] - a[0]) * ratio
@@ -262,18 +320,19 @@ function _buildPathLookupFromGeoJson(routeGeoJson) {
   // 终点（确保和 routeGeoJson 末端一致）
   _roamPathLookup.push({ dist: cumDist, lon: coords[coords.length-1][0], lat: coords[coords.length-1][1] })
   _roamTotalDist = cumDist
-  // 日志（开发期验证）
   console.log(`[TripTimeline] 漫游路径: ${coords.length} 原始点 → ${_roamPathLookup.length} 插值点, 总长 ${cumDist.toFixed(0)}m`)
 }
 
 // 🆕 给定经纬度，在查找表里找最近的锚点索引（返回查找表下标）
+// 🆕 等距冲突时偏向靠后的索引（避免闭环场景下多个同坐标点都匹配到第一个）
 function _findNearestLookup(lon, lat) {
   let bestIdx = 0, bestDist = Infinity
   for (let i = 0; i < _roamPathLookup.length; i++) {
     const p = _roamPathLookup[i]
     const dLat = p.lat - lat, dLon = p.lon - lon
     const d = Math.sqrt(dLat*dLat + dLon*dLon)
-    if (d < bestDist) { bestDist = d; bestIdx = i }
+    // 🆕 用 <= 替换 <：等距时保留更靠后的索引，优先匹配路径末端位置
+    if (d <= bestDist) { bestDist = d; bestIdx = i }
   }
   return bestIdx
 }
@@ -349,7 +408,7 @@ function scheduleNextStepOrDone(delay = 0) {
   }, delay)
 }
 
-// 启动段内插值：从 roamIdx → roamIdx+1（沿真实路网折线）
+// 启动段内插值：从 roamIdx → roamIdx+1（沿真实路网折线，匀速）
 function _startSegment() {
   const list = props.scheme.spotList
   const fromIdx = roamIdx.value
@@ -358,23 +417,30 @@ function _startSegment() {
 
   const fromDist = _roamPathLookup[_roamSpotDistIdx[fromIdx]]?.dist ?? 0
   const toDist   = _roamPathLookup[_roamSpotDistIdx[toIdx]]?.dist ?? _roamTotalDist
+  const segDist = Math.max(1, toDist - fromDist)  // 本段实际距离（米），至少 1m 防止除零
+  // 先按匀速算时长，再 clamp 到 [0.5s, 15s]，保证长路不拖沓、短路不闪烁
+  const rawMs = (segDist / ROAM_SPEED_MPS) * 1000
+  const durationMs = Math.min(15000, Math.max(500, rawMs))
 
   _roamProgress = {
     fromDist, toDist,
     startTime: performance.now(),
-    durationMs: SEG_ANIM_MS,   // 🆕 固定 12 秒走完一段
+    durationMs,   // 🆕 匀速：按段距离 / 速度 计算
     _fromSpot: fromSpot, _toSpot: toSpot
   }
   tickRoam()
 }
 
-// rAF 节流的段内插值动画（沿真实路网折线逐帧取点）
+// rAF 节流的段内插值动画（沿真实路网折线逐帧取点，匀速）
 function tickRoam() {
   if (roamState.value !== ROAM_STATE.PLAYING || !_roamProgress) return
   const { fromDist, toDist, startTime, durationMs } = _roamProgress
   let t = Math.min(1, (performance.now() - startTime) / durationMs)
-  // easeInOutCubic：起步慢、中间快、收尾慢（走路自然感）
-  t = t < 0.5 ? 4*t*t*t : 1 - Math.pow(-2*t + 2, 3) / 2
+  // 🆕 匀速：线性插值，不再用 ease 缓动
+  // 起步前 2% 做极轻微缓入，避免画面突然启动感
+  if (t < 0.02) t = t * t / 0.0004
+  // 收尾前 2% 做极轻微缓出，平滑停止
+  else if (t > 0.98) t = 1 - (1 - t) * (1 - t) / 0.0004
 
   let lon, lat
   // 🆕 优先沿折线查找表取点；查找表为空 → fallback 直线插值
@@ -449,23 +515,36 @@ onUnmounted(() => {
   height:100%;
 }
 
-/* ========== 顶部方案 chip 条 ========== */
-.tt-scheme-bar {
-  display:flex; gap:6px; margin-bottom:8px;
-  flex-wrap:wrap;
+/* ========== 顶部方案 chip 条（二维：算法 × 出行方式） ========== */
+.tt-scheme-bar { margin-bottom: 6px; }
+.tt-scheme-row {
+  display: flex; align-items: center; gap: 6px;
+  flex-wrap: wrap;
+  padding: 4px 0;
+}
+.tt-scheme-row + .tt-scheme-row {
+  border-top: 1px dashed var(--color-border);
+  padding-top: 6px;
+}
+.tt-scheme-label {
+  font-size: 10px; color: #846f5b;
+  font-weight: 600; flex-shrink: 0;
+  min-width: 52px;
 }
 .tt-scheme-chip {
   padding: 3px 10px;
-  font-size:11px; border-radius:10px;
-  border:1px solid var(--color-border);
-  background:#fff; cursor:pointer;
-  transition:all 0.15s;
-  color:#666;
+  font-size: 11px; border-radius: 10px;
+  border: 1px solid var(--color-border);
+  background: #fff; cursor: pointer;
+  transition: all 0.15s;
+  color: #666;
+  font-family: inherit;
 }
-.tt-scheme-chip:hover { background:var(--color-tab-bg); }
+.tt-scheme-chip:hover { background: var(--color-tab-bg); }
 .tt-scheme-chip.active {
-  border-width:2px; font-weight:600;
+  border-width: 2px; font-weight: 600;
   box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+  background: #fff;
 }
 
 /* ========== 方案总览 ========== */

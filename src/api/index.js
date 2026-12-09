@@ -17,12 +17,13 @@ export const USE_MOCK = false
 // 🔴 TODO: 联调时配置真实后端地址 + 超时 + 拦截器
 export const http = axios.create({
   baseURL: 'http://localhost:5000',
-  timeout: 10000
+  timeout: 20000   // 路网查询（Dijkstra/A*）可能稍慢，给 20s 缓冲
 })
 
 // ---------- 导出所有业务 API ----------
 export { guideApi } from './guide'
 export { routeApi } from './route'
+export { llmApi } from './llm'
 // 后续继续加：
 // export { poiApi } from './poi'           // POI 查询（王茜）
 // export { itineraryApi } from './itinerary' // 日程保存

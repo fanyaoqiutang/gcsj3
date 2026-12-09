@@ -109,7 +109,25 @@
 
     <!-- ========== 中间地图 ========== -->
     <main class="plan-center">
-      <MapContainer ref="mapRef" @poi-click="onPoiClick" />
+      <MapContainer ref="mapRef" @poi-click="onPoiClick">
+        <!-- 🆕 统一 POI 浮层弹窗（通过 Overlay 跟随地图点位） -->
+        <template #poi-popup>
+          <PoiPopupCard
+            :poi-data="currentPoi"
+            :visible="!!currentPoi"
+            mode="multi-spot"
+            :is-poi-added="isPoiAdded"
+            @close="closePopup"
+            @add-to-list="addPoiToList"
+          />
+        </template>
+      </MapContainer>
+
+      <!-- 🎯 右上角地图控件 -->
+      <div class="map-controls">
+        <button class="ctrl-btn" title="🎯 复位到成都" @click="handleResetView">🎯</button>
+      </div>
+
       <div v-if="store.multiPoiList.length" class="poi-count-badge sticky-card">
         🎯 已选 <strong>{{ store.multiPoiList.length }}</strong> 个景点
       </div>
@@ -207,74 +225,108 @@
         />
       </div>
 
-      <!-- Tab3：手账预览（原内容不动） -->
+      <!-- Tab3：路线预览（v2 便利贴 + 步行/地铁切换 + 通勤时长） -->
       <div v-show="store.multiRightTab==='journal'" class="right-content">
-        <div v-if="!schemeList.length" class="empty-card sticky-card">
+        <div v-if="!groupedSchemes.length" class="empty-card sticky-card">
           💡 规划后展示路线预览
         </div>
-        <div v-for="(s, i) in schemeList" :key="s.schemeId"
+        <!-- 🔴 每张卡片 = 一种游览顺序，内部可切换出行方式 -->
+        <div
+          v-for="(group, gi) in groupedSchemes"
+          :key="group.orderKey"
           class="journal-card"
-          :class="{ active: store.currentSchemeId===s.schemeId }"
-          :style="{transform: `rotate(${(i-0.5)*1.2}deg)`}"
-          @click="store.setCurrentScheme(s.schemeId)"
+          :class="{ active: store.currentSchemeId === activeVariant(group)?.schemeId }"
+          :style="{ transform: `rotate(${(gi - 0.5) * 1.2}deg)` }"
+          @click="onGroupClick(group)"
         >
-          <!-- 🆕 部分失败警告 -->
-          <div v-if="s.isPartial && s.failedSegments?.length" class="partial-warn">
-            <div class="pw-title">⚠️ 该方案部分路段无路网覆盖</div>
-            <div class="pw-list">
-              <div v-for="(f, fi) in s.failedSegments" :key="fi" class="pw-item">
-                「{{ f.fromName }}」→「{{ f.toName }}」
-              </div>
+          <!-- 🔴 卡片标题：【推荐路线 1/2】，优势标签 -->
+          <div class="journal-head">
+            <h4 class="journal-title">📌 推荐路线 {{ gi + 1 }}</h4>
+            <!-- 🆕 自动识别的优势标签 -->
+            <div class="journal-advantage">
+              <span v-if="group.advantageTag === 'fastest'" class="adv-tag fastest">⚡ 省时优先</span>
+              <span v-else-if="group.advantageTag === 'shortest'" class="adv-tag shortest">🎯 顺路少绕路</span>
+              <span v-else-if="group.advantageTag === 'balanced'" class="adv-tag balanced">⚖️ 均衡选择</span>
             </div>
-            <div class="pw-hint">💡 建议换地铁模式或去掉这些景点</div>
           </div>
 
-          <h4>{{ s.schemeName }}</h4>
-          <div class="journal-meta">
-            📏 {{ s.totalDistance }} · ⏱️ {{ s.totalTravelTime }}
-            <span v-if="s.transferCount>0"> · 🔄 换乘{{ s.transferCount }}次</span>
+          <!-- 🆕 出行方式切换器（步行 / 地铁）—— 仅左侧选地铁+步行时显示 -->
+          <div v-if="travelMode === 'metro' && group.walkVariant && group.metroVariant" class="mode-tab-switch" @click.stop>
+            <button
+              class="mode-tab"
+              :class="{ active: group.activeMode === 'walk' }"
+              @click="setGroupMode(group, 'walk')"
+            >🚶 步行</button>
+            <button
+              class="mode-tab"
+              :class="{ active: group.activeMode === 'metro' }"
+              @click="setGroupMode(group, 'metro')"
+            >🚇 地铁</button>
           </div>
-          <div class="journal-tags">
-            <span v-if="travelMode==='metro'" class="journal-tag">🚇 地铁+步行</span>
-            <span v-if="blockedSel" class="journal-tag warn">⚠️ 封闭仿真</span>
-            <span v-if="store.multiPoiList.length" class="journal-tag">🎯 {{ store.multiPoiList.length }} 个景点</span>
+
+          <!-- 🆕 选中 variant 的实时数据 -->
+          <template v-if="activeVariant(group)">
+            <div class="journal-meta">
+              📏 {{ activeVariant(group).totalDistance }} · ⏱️ {{ activeVariant(group).totalTravelTime }}
+              <span v-if="activeVariant(group)?.transferCount > 0"> · 🔄 换乘{{ activeVariant(group)?.transferCount }}次</span>
+            </div>
+
+            <!-- 🆕 地铁绕行备注（地铁耗时比步行长 20%+ 时提示） -->
+            <div
+              v-if="group.metroVsWalkNote"
+              class="metro-note"
+            >💡 {{ group.metroVsWalkNote }}</div>
+
+            <!-- 部分失败警告 -->
+            <div
+              v-if="activeVariant(group).isPartial && activeVariant(group).failedSegments?.length"
+              class="partial-warn"
+            >
+              <div class="pw-title">⚠️ 该方案部分路段无路网覆盖</div>
+              <div class="pw-list">
+                <div v-for="(f, fi) in activeVariant(group).failedSegments" :key="fi" class="pw-item">
+                  「{{ f.fromName }}」→「{{ f.toName }}」
+                </div>
+              </div>
+              <div class="pw-hint">💡 建议换地铁或去掉这些景点</div>
+            </div>
+
+            <!-- 🆕 景点列表：补充通勤时长，区分停留 vs 路上 -->
+            <ol class="journal-spots">
+              <li v-for="(sp, k) in activeVariant(group).spotList" :key="sp.spotId" class="journal-spot">
+                <div class="spot-main">
+                  <span class="spot-num">{{ k + 1 }}</span>
+                  <span class="spot-name">{{ sp.name }}</span>
+                  <span v-if="sp.stayMinutes" class="spot-stay-badge">停留 {{ sp.stayMinutes }}min</span>
+                </div>
+                <!-- 🆕 段间通勤时长（从 segments 数组中取） -->
+                <div
+                  v-if="k < activeVariant(group).segments?.length"
+                  class="spot-commute"
+                >
+                  <span class="commute-icon">➤</span>
+                  <span class="commute-label">路上</span>
+                  <span class="commute-time">{{ activeVariant(group).segments[k]?.durationMin || '—' }}分钟</span>
+                  <span class="commute-dist">（{{ activeVariant(group).segments[k]?.distanceKm || '—' }}）</span>
+                </div>
+                <!-- 🆕 最后一个景点无通勤，标注终点 -->
+                <div v-else-if="k === activeVariant(group).spotList.length - 1" class="spot-commute end">
+                  <span class="commute-icon">🏁</span>
+                  <span class="commute-label">终点</span>
+                </div>
+              </li>
+            </ol>
+          </template>
+
+          <!-- 无 variant（某模式不可达）的占位 -->
+          <div v-else class="journal-no-variant">
+            😔 当前出行方式暂无路网可达
           </div>
-          <ol class="journal-spots">
-            <li v-for="(sp, k) in s.spotList" :key="sp.spotId">
-              {{ k+1 }}. {{ sp.name }}
-              <span v-if="sp.stayMinutes" class="journal-stay">建议停留{{ sp.stayMinutes }}min</span>
-            </li>
-          </ol>
         </div>
       </div>
     </aside>
 
-    <!-- ========== POI 便利贴弹窗（右下，与首页/单点页一致） ========== -->
-    <div v-if="showPoiPopup" class="poi-popup sticky-card">
-      <button class="popup-close" @click="showPoiPopup=false">✕</button>
-      <img v-if="currentPoi?.imageUrl" :src="currentPoi.imageUrl" class="poi-img" />
-      <div class="poi-title-row">
-        <h3>{{ currentPoi?.name }}</h3>
-        <button class="tts-btn" :class="{ speaking: ttsSpeaking }"
-          :title="ttsSpeaking ? '⏹️ 停止播报' : '🔊 朗读景点介绍'"
-          @click="toggleSpeakPoi">
-          {{ ttsSpeaking ? '⏹️' : '🔊' }}
-        </button>
-      </div>
-      <p class="poi-desc">{{ currentPoi?.description }}</p>
-      <div class="poi-meta">
-        <span>👥 人流 {{ currentPoi?.crowdIndex }}/5</span>
-        <span>⏱️ 停留 {{ currentPoi?.stayDuration }}min</span>
-      </div>
-      <div class="popup-btns">
-        <button
-          v-if="!isPoiAdded"
-          class="btn-primary"
-          @click="addPoiToList"
-        >➕ 加入景点列表</button>
-        <button v-else class="btn-secondary" disabled>✅ 已加入</button>
-      </div>
-    </div>
+
   </div>
 </template>
 
@@ -282,6 +334,7 @@
 import { ref, watch, computed, onMounted, onUnmounted } from 'vue'
 import draggable from 'vuedraggable'
 import MapContainer from '@/components/MapContainer.vue'
+import PoiPopupCard from '@/components/PoiPopupCard.vue'
 import TripTimeline from '@/components/TripTimeline.vue'
 import { useGlobalStore } from '@/store'
 import { routeApi } from '@/api/route'
@@ -321,13 +374,14 @@ watch(() => store.multiPoiList.map(p => p.id), ids => {
   }
 }, { deep: true })
 
-// ========== POI 便利贴弹窗 ==========
+// ========== POI 悬浮卡片 ==========
 const showPoiPopup = ref(false)
 const currentPoi = ref(null)
 const isPoiAdded = computed(() =>
   currentPoi.value ? store.multiPoiList.some(p => p.id === currentPoi.value.id) : false
 )
 function onPoiClick(poiData) { currentPoi.value = poiData; showPoiPopup.value = true }
+function closePopup() { currentPoi.value = null; showPoiPopup.value = false }
 function addPoiToList() {
   if (!currentPoi.value || isPoiAdded.value) return
   store.addMultiPoi({
@@ -387,10 +441,131 @@ const filteredPois = computed(() => {
   return scored.slice(0, 20).map(s => s.p)
 })
 
+// =========================================================
+// 🔴 Tab3 路线预览：按游览顺序分组 + 步行/地铁切换
+// =========================================================
+
+/** 计算一个组的「顺序唯一 key」：用 visit_order 数组拼接 */
+function orderKeyOf(scheme) {
+  const vo = scheme?.visit_order
+  if (Array.isArray(vo)) return 'vo:' + vo.join('-')
+  if (Array.isArray(scheme?.spotList)) {
+    return 'sl:' + scheme.spotList.map(s => s.spotId || s.name).join('|')
+  }
+  return 'sid:' + (scheme?.schemeId || 'unknown')
+}
+
+/** 🔴 把后端 schemeList（最多 4 个：2启发式×2mode）
+ *  按游览顺序分组 → 每组内含 walk + metro 两个 variant */
+const groupedSchemes = computed(() => {
+  const raw = schemeList.value
+  if (!raw || !raw.length) return []
+
+  const bucketMap = new Map()
+  for (const s of raw) {
+    const key = orderKeyOf(s)
+    if (!bucketMap.has(key)) bucketMap.set(key, [])
+    bucketMap.get(key).push(s)
+  }
+
+  const groups = []
+  for (const [key, schemes] of bucketMap) {
+    const walkVariant = schemes.find(s => s.routeMode === 'walk') || null
+    const metroVariant = schemes.find(s => s.routeMode === 'metro') || null
+
+    const hasWalk = !!walkVariant
+    const hasMetro = !!metroVariant
+    let activeMode = travelMode.value
+    if ((activeMode === 'walk' && !hasWalk) || (activeMode === 'metro' && !hasMetro)) {
+      activeMode = hasWalk ? 'walk' : (hasMetro ? 'metro' : null)
+    }
+
+    // 自动识别优势标签
+    let advantageTag = 'balanced'
+    let metroVsWalkNote = ''
+
+    if (walkVariant && metroVariant) {
+      const walkTime = walkVariant.total_time_min || 0
+      const metroTime = metroVariant.total_time_min || 0
+      const walkDist = walkVariant.total_distance_m || 0
+      const metroDist = metroVariant.total_distance_m || 0
+
+      const timeRatio = metroTime > 0 ? walkTime / metroTime : 1
+      const distRatio = metroDist > 0 ? walkDist / metroDist : 1
+
+      if (Math.abs(timeRatio - 1) > 0.15) advantageTag = 'fastest'
+      if (Math.abs(distRatio - 1) > 0.2) advantageTag = 'shortest'
+
+      if (metroTime > walkTime * 1.2) {
+        metroVsWalkNote = '景点位置分散，地铁绕行距离较长，建议步行更省时'
+      } else if (metroDist > walkDist * 1.3) {
+        metroVsWalkNote = '该顺序下地铁绕行较远，步行路线更紧凑'
+      }
+    } else if (walkVariant && !metroVariant) {
+      advantageTag = 'shortest'
+    } else if (!walkVariant && metroVariant) {
+      advantageTag = 'fastest'
+    }
+
+    groups.push({
+      orderKey: key,
+      walkVariant,
+      metroVariant,
+      activeMode,
+      advantageTag,
+      metroVsWalkNote,
+    })
+  }
+
+  return groups
+})
+
+/** 取组内当前选中的 variant（加空值保护） */
+function activeVariant(group) {
+  if (!group) return null
+  return group.activeMode === 'walk' ? group.walkVariant : group.metroVariant
+}
+
+/** 切换组内步行/地铁 */
+function setGroupMode(group, mode) {
+  if (mode === 'walk' && !group.walkVariant) return
+  if (mode === 'metro' && !group.metroVariant) return
+  group.activeMode = mode
+  const targetScheme = mode === 'walk' ? group.walkVariant : group.metroVariant
+  if (targetScheme) store.setCurrentScheme(targetScheme.schemeId)
+}
+
+/** 点击卡片整体 → 激活当前 variant */
+function onGroupClick(group) {
+  const v = activeVariant(group)
+  if (v) store.setCurrentScheme(v.schemeId)
+}
+
 // 当前选中的方案（给时间轴组件用）
 const currentScheme = computed(() =>
   schemeList.value.find(s => s.schemeId === store.currentSchemeId) || schemeList.value[0] || null
 )
+
+// ========== 🔴 后端 schemeName 清洗（移除专业术语） ==========
+watch(schemeList, list => {
+  if (list?.length > 0) {
+    const bucketKeyToIdx = new Map()
+    for (const s of list) {
+      const key = orderKeyOf(s)
+      if (!bucketKeyToIdx.has(key)) bucketKeyToIdx.set(key, bucketKeyToIdx.size)
+      const orderIdx = bucketKeyToIdx.get(key)
+      const modeTag = s.routeMode === 'metro' ? '·地铁' : ''
+      const manualTag = s.schemeId?.includes('manual') ? '·按用户顺序' : ''
+      s.schemeName = `推荐路线${orderIdx + 1}${modeTag}${manualTag}`
+    }
+  }
+}, { flush: 'sync' })
+
+// ========== 🔴 左侧出行方式切换 → 自动重规划 ==========
+watch(travelMode, () => {
+  if (!store.multiPoiList.length || !schemeList.value.length) return
+  setTimeout(() => { handlePlan() }, 0)
+})
 
 // ========== 封闭道路 → MapContainer 渲染红色高亮 ==========
 watch(blockedSel, v => {
@@ -558,6 +733,19 @@ function doClearAll() {
   mapRef.value?.clearAll?.()
 }
 
+// 🎯 仅复位视角到成都中心 + 关闭弹窗
+function handleResetView() {
+  closePopup?.()
+  mapRef.value?.resetView?.()
+}
+
+// 右上角 ⟳ 按钮：清空 + 复位视角
+function handleRefresh() {
+  closePopup?.()
+  doClearAll()
+  mapRef.value?.resetView?.()
+}
+
 async function regenerateManual() {
   if (!currentScheme.value) return
   loading.value = true
@@ -692,8 +880,23 @@ async function regenerateManual() {
   z-index:10;
 }
 .poi-count-badge strong { color:var(--color-primary); font-size:14px; }
-/* plan-center 需要 position:relative */
+/* plan-center 需要 position:relative 让 poi-count-badge / map-controls 绝对定位 */
 .plan-center { position:relative; }
+
+/* 右上角地图控件（🎯 复位 + ⟳ 清空） */
+.map-controls {
+  position:absolute; top:12px; right:12px;
+  display:flex; flex-direction:column; gap:2px;
+  z-index:6;
+}
+.ctrl-btn {
+  width:32px; height:32px;
+  border:1px solid var(--color-border); background:#fff;
+  cursor:pointer; font-size:16px; font-weight:700;
+  border-radius:2px; color:var(--color-text);
+}
+.ctrl-btn:hover { background:var(--color-tab-bg); }
+
 /* ========== POI 弹窗 + 朗读 ========== */
 .poi-popup { position: absolute; right: 18px; bottom: 60px; width: 280px; z-index: 10; background: #faf5ee; border: 1px solid #d4a574; border-radius: 10px; padding: 14px; box-shadow: 0 6px 20px rgba(100,60,40,.2); }
 .poi-popup .popup-close { position: absolute; top: 6px; right: 10px; border: none; background: transparent; font-size: 16px; cursor: pointer; color: #888; }
@@ -708,4 +911,128 @@ async function regenerateManual() {
 .tts-btn.speaking { background: #c44536; color: #fff; animation: tts-pulse 1.2s infinite; }
 @keyframes tts-pulse { 0%,100% { transform: scale(1); } 50% { transform: scale(1.15); } }
 
+/* =========================================================
+   🆕 Journal v2 样式 —— 便利贴风 + 国风配色
+   ========================================================= */
+
+/* 卡片头部：标题 + 优势标签 */
+.journal-head {
+  display: flex; justify-content: space-between;
+  align-items: center; margin-bottom: 6px;
+}
+.journal-title {
+  font-size: 14px; color: var(--color-primary, #c44536);
+  font-weight: 700; margin: 0;
+}
+.journal-advantage {
+  flex-shrink: 0;
+}
+
+/* 🔴 优势标签（自动识别） */
+.adv-tag {
+  display: inline-block; font-size: 10px;
+  padding: 2px 8px; border-radius: 10px;
+  font-weight: 600; white-space: nowrap;
+}
+.adv-tag.fastest   { background: #fdecea; color: #c0392b; border: 1px solid #e74c3c; }
+.adv-tag.shortest  { background: #eafaf1; color: #27ae60; border: 1px solid #5b8c5a; }
+.adv-tag.balanced  { background: var(--color-tab-bg, #f8f3ec); color: #846f5b; border: 1px solid var(--color-border, #e8e0d5); }
+
+/* 🆕 出行方式切换器（胶囊 tab） */
+.mode-tab-switch {
+  display: flex; gap: 2px; margin-bottom: 8px;
+  background: var(--color-tab-bg, #f8f3ec);
+  border: 1px solid var(--color-border, #e8e0d5);
+  border-radius: 14px;
+  padding: 2px;
+}
+.mode-tab {
+  flex:1; padding: 5px 8px;
+  border: none; background: transparent;
+  font-size: 11px; cursor: pointer;
+  border-radius: 12px;
+  color: #846f5b; font-weight: 500;
+  transition: all 0.15s;
+}
+.mode-tab:hover { color: var(--color-primary); }
+.mode-tab.active {
+  background: #fff; color: var(--color-primary, #c44536);
+  box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+  font-weight: 700;
+}
+
+/* 🆕 地铁绕行备注 */
+.metro-note {
+  font-size: 10px; padding: 6px 8px;
+  background: #fef9e7; border: 1px dashed #f39c12;
+  border-radius: 3px; color: #8b6914;
+  line-height: 1.5; margin-bottom: 8px;
+}
+
+/* 🆕 景点列表：景点 + 停留 + 通勤三段 */
+.journal-spots {
+  list-style: none; padding: 0; margin: 0;
+  font-size: 12px; color: #555;
+}
+.journal-spot {
+  padding: 6px 0;
+  border-bottom: 1px dotted var(--color-border, #e8e0d5);
+}
+.journal-spot:last-child { border-bottom: none; }
+
+.spot-main {
+  display: flex; align-items: center; gap: 6px;
+}
+.spot-num {
+  width: 18px; height: 18px; border-radius: 50%;
+  background: var(--color-primary, #c44536);
+  color: #fff; font-size: 10px; font-weight: 700;
+  display: flex; align-items: center; justify-content: center;
+  flex-shrink: 0;
+}
+.spot-name { flex: 1; color: #333; font-weight: 500; }
+.spot-stay-badge {
+  font-size: 10px; padding: 1px 6px;
+  background: var(--color-tab-bg, #f8f3ec);
+  color: #846f5b; border-radius: 8px;
+  border: 1px solid var(--color-border, #e8e0d5);
+  flex-shrink: 0;
+}
+
+/* 🆕 段间通勤行 */
+.spot-commute {
+  display: flex; align-items: center; gap: 4px;
+  margin-top: 4px; margin-left: 24px; /* 与景点名对齐（留 num 的位置） */
+  font-size: 10px; color: #846f5b;
+  padding: 2px 0 2px 8px;
+  border-left: 1px dashed var(--color-border, #e8e0d5);
+}
+.spot-commute .commute-icon {
+  font-size: 9px; color: #5b8c5a;
+}
+.spot-commute .commute-label {
+  color: #846f5b;
+}
+.spot-commute .commute-time {
+  color: var(--color-primary, #c44536); font-weight: 600;
+}
+.spot-commute .commute-dist {
+  color: #aaa; font-size: 10px;
+}
+.spot-commute.end {
+  color: #c44536; border-left-color: #c44536;
+}
+
+/* 无 variant 占位 */
+.journal-no-variant {
+  text-align: center; font-size: 11px; color: #aaa;
+  padding: 16px; background: #fafafa;
+  border-radius: 4px; margin-top: 8px;
+}
+
+/* journal-card active 联动（组内 variant 切换时卡片也高亮） */
+.journal-card.active {
+  box-shadow: 0 0 0 2px var(--color-primary, #c44536), 0 4px 12px rgba(196,69,54,0.15);
+  transform: rotate(0deg) !important;
+}
 </style>

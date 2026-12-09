@@ -45,7 +45,10 @@ def _resolve_node_names(graph, path_node_ids):
 
 
 def plan_route(graph, origin_xy, dest_xy, mode='walk', algorithm='astar',
-               blocked_segment_id=None):
+               blocked_segment_id=None, verbose=True):
+    """
+    verbose=False → 内部 stitch 调用时静默，避免多景点时刷屏
+    """
     """
     参数:
       graph:              GraphBuilder 实例（有 .graph / .nearest_node / .node_coords）
@@ -90,31 +93,48 @@ def plan_route(graph, origin_xy, dest_xy, mode='walk', algorithm='astar',
             line_gid = blocked_segment_id.replace('metro_line_', '')
             prefix_match = f'metro_{line_gid}_'
 
+        # 🆕 先收集到 to_remove，遍历完快照后统一删（避免遍历时删边影响迭代）
+        # 🆕 prefix_match 只删 metro mode 的边！避免误删 transfer/walk 边
+        to_remove = []
         for u, v, attrs in list(g.edges(data=True)):
             eid = attrs.get('edge_id', '')
-            if eid == blocked_segment_id:          # 精确匹配 walk_edge
-                removed_edges.append((u, v, attrs))
-                g.remove_edge(u, v)
-            elif prefix_match and eid.startswith(prefix_match):  # 前缀匹配地铁线
+            edge_mode = attrs.get('mode', 'walk')
+            if eid == blocked_segment_id:
+                to_remove.append((u, v, attrs))
+            elif prefix_match and eid.startswith(prefix_match) and edge_mode == 'metro':
+                # 🆕 加 edge_mode == 'metro' 过滤！防止 metro_285_transfer_xxx 被误匹配
+                to_remove.append((u, v, attrs))
+
+        for u, v, attrs in to_remove:
+            if g.has_edge(u, v):   # 防御性：可能已被 mode filter 或前面删过
                 removed_edges.append((u, v, attrs))
                 g.remove_edge(u, v)
 
         if removed_edges:
-            print(f'[plan_route] 🚧 封闭屏蔽 {len(removed_edges)} 条边: {blocked_segment_id}')
+            if verbose:
+                print(f'[plan_route] 🚧 封闭屏蔽 {len(removed_edges)} 条边: {blocked_segment_id}')
 
     # 3. mode 严格过滤：walk 模式屏蔽 metro/transfer 边
     allowed_modes = _allowed_edge_modes(mode)
     filtered_edges = []
+    # 🆕 同样：先收集后统一删 + has_edge 防御
+    to_filter = []
     for u, v, attrs in list(g.edges(data=True)):
         if attrs.get('mode', 'walk') not in allowed_modes:
+            to_filter.append((u, v, attrs))
+    for u, v, attrs in to_filter:
+        if g.has_edge(u, v):
             filtered_edges.append((u, v, attrs))
             g.remove_edge(u, v)
 
     # 4. 选算法求解 + 还边（try/finally 保证无论成功失败都还原）
     try:
+        print(f'[plan_route] 🧭  algorithm="{algorithm}" → ', end='')
         if algorithm == 'dijkstra':
+            print('进入 Dijkstra 分支')
             path, cost_sec, length_m = shortest_path_dijkstra(g, start, end)
         else:
+            print('进入 A* 分支')
             path, cost_sec, length_m = shortest_path_astar(g, start, end)
 
         # 🆕 调试：不可达时打印连通性分析
@@ -215,23 +235,24 @@ def plan_route(graph, origin_xy, dest_xy, mode='walk', algorithm='astar',
             "isSnapFix": True,
         })
 
-    # 7. 🆕 调试日志：打印 segment 明细
+    # 7. 精简日志：只打一行汇总，不逐段遍历
     mode_counter = {}
     for s in segments:
         m = s['mode']
         mode_counter[m] = mode_counter.get(m, 0) + 1
-    print(f'[plan_route] ✅ path {start}→{end} ({mode})')
-    print(f'[plan_route]    📊 segments: {mode_counter}')
-    for i, s in enumerate(segments):
-        print(f'[plan_route]    [{i}] {s["mode"]:8s} {s["fromName"]} → {s["toName"]} ({s["distance_m"]:.0f}m)')
+    if verbose:
+        print(f'[plan_route] ✅ segments={mode_counter}  dist={length_m:.0f}m  time={cost_sec/60:.1f}min')
 
     # 8. 换乘次数 = 相邻段 mode 切换次数（跳过 transfer，只计 walk ↔ metro）
+    # access 段归为 walk（access 是 snap 补偿的步行接驳，不是独立出行方式）
     transit_count = 0
     prev_mode = None
     for s in segments:
         m = s['mode']
         if m == 'transfer':
             continue
+        if m == 'access':
+            m = 'walk'   # 🆕 access 视为 walk
         if prev_mode is not None and m != prev_mode:
             transit_count += 1
         prev_mode = m
@@ -265,56 +286,219 @@ def plan_route(graph, origin_xy, dest_xy, mode='walk', algorithm='astar',
 def plan_multi_poi_route(graph, poi_coords, mode='walk', preserved_order=False,
                           blocked_segment_id=None, poi_names=None):
     """
-    多景点游览路线规划（4.3 多维度方案：walk-only vs metro 对比）
-      preserved_order=False → TSP 启发式自动排序 → 每种启发式同时出 walk-only + metro
-      preserved_order=True  → 按用户传入顺序  → 同时出 walk-only + metro
-    poi_names: 可选，每个 POI 对应的名字列表（和 poi_coords 等长）
-    返回 { schemeList: [ {...}, ... ] }  最多 4 个方案（2启发式 × 2mode）
+    多景点游览路线规划 —— 多算法并行 + 按 mode 独立评分排序取 Top K
+      preserved_order=False → TSP 算法池 × 2mode → 每种 mode 内评分排序取 Top K=2
+      preserved_order=True  → 按用户顺序 × 2mode（不做 TSP）
+    返回 { schemeList: [ {...}, ... ] }  每种 mode 最多 2 个，已按 score 升序
     """
-    from back.algorithms.tsp import _build_pairwise_distances, nearest_neighbor, farthest_insertion
+    from back.algorithms.tsp import (
+        _build_pairwise_distances,
+        nearest_neighbor, farthest_insertion, two_opt,
+    )
 
     if not poi_coords or len(poi_coords) < 2:
         return None
 
-    BASE_MODES = ['walk', 'metro']
+    # ========== 🆕 性能监测：分 3 阶段计时 ==========
+    import time as _time
+    _T_ALL = _time.perf_counter()
+    _perf = {
+        'dist_matrix_ms': 0.0,   # 两两 POI Dijkstra 距离矩阵
+        'tsp_pool_ms': 0.0,      # TSP 算法池（nearest + farthest + 2opt）
+        'stitch_ms': 0.0,        # 逐段 plan_route stitch
+        'stitch_count': 0,       # stitch 调用次数
+        'mode': mode,
+    }
 
-    def _build_order_schemes(order_idx, base_id, base_name, tsp_algo):
-        out = []
-        for m in BASE_MODES:
-            scheme = _stitch_segments(graph, poi_coords, order_idx, m,
-                                      blocked_segment_id, poi_names=poi_names)
-            if scheme is None:
-                continue
-            scheme['tsp_algorithm'] = tsp_algo
-            scheme['visit_order'] = order_idx
-            scheme['routeMode'] = m
-            scheme['schemeName'] = f"{base_name}{'·地铁' if m == 'metro' else ''}"
-            scheme['schemeId'] = f"{base_id}-{m}"
-            out.append(scheme)
-        return out
+    # 🔴 左侧出行方式决定后端返回哪些 mode（二选一，不混）
+    # mode='walk'   → 只返回纯步行方案
+    # mode='metro'  → 只返回地铁+步行混合方案（地铁方案里自然包含步行接驳段）
+    ALL_MODES = ['walk'] if mode == 'walk' else ['metro']
+    K_TOP = 2  # 按游览顺序配对后，保留前几组
 
-    # ---------- TSP 自动排序（用 walk-only 距离矩阵求顺序） ----------
+    def _scheme_score(s):
+        """综合评分：时间权重 60% + 距离权重 30% + 换乘惩罚 5"""
+        time_min = s.get('total_time_min', 0)
+        dist_km  = s.get('total_distance_m', 0) / 1000
+        transit  = s.get('transitCount', 0) or 0
+        return time_min * 0.6 + dist_km * 0.3 + transit * 5
+
+    def _stitch_with_meta(order_idx, m, algo_name):
+        """stitch 一条游览顺序为 walk/metro scheme 并打上算法元信息"""
+        scheme = _stitch_segments(graph, poi_coords, order_idx, m,
+                                  blocked_segment_id, poi_names=poi_names)
+        if scheme is None:
+            return None
+        scheme['tsp_algorithm'] = algo_name
+        scheme['visit_order']   = list(order_idx)
+        scheme['routeMode']     = m
+        scheme['schemeId']      = f"multi-{algo_name}-{'-'.join(str(x) for x in order_idx)[:20]}-{m}"
+        scheme['score']         = _scheme_score(scheme)
+        return scheme
+
+    # ---------- TSP 自动排序 ----------
     if not preserved_order and len(poi_coords) > 2:
+        _t0 = _time.perf_counter()
         dist_matrix, _ = _build_pairwise_distances(poi_coords, graph)
+        _perf['dist_matrix_ms'] = round((_time.perf_counter() - _t0) * 1000, 2)
 
-        schemes = []
-        algo_label_map = {'nearest-neighbor': 'A', 'farthest-insertion': 'B'}
-        for algo_name, order_fn in [('nearest-neighbor', nearest_neighbor),
-                                     ('farthest-insertion', farthest_insertion)]:
-            order_idx, _ = order_fn(dist_matrix, start_idx=0)
-            base_id = f"multi-{algo_label_map[algo_name]}"
-            schemes.extend(_build_order_schemes(
-                order_idx, base_id, _label_for_algo(algo_name), algo_name))
+        _t1 = _time.perf_counter()
+        # 2 种 TSP 启发式（距离矩阵估分，0 成本）
+        candidates = []
+        for algo_name, algo_fn in [
+            ('nearest-neighbor',   nearest_neighbor),
+            ('farthest-insertion', farthest_insertion),
+        ]:
+            order_idx, total = algo_fn(dist_matrix, 0)
+            candidates.append((algo_name, order_idx, total))
 
-        if schemes:
-            return {"schemeList": schemes}
+        # 如果两种启发式产出相同游览顺序 → 对它跑 2-opt 看能不能优化出不同的
+        seen = set(tuple(o) for _, o, _ in candidates)
+        if len(seen) < K_TOP:
+            # 选距离矩阵估分更好的那个跑 2-opt
+            candidates.sort(key=lambda x: x[2] or float('inf'))
+            base_name, base_order, _ = candidates[0]
+            opt_order, opt_total = two_opt(list(base_order), dist_matrix, 0)
+            opt_tup = tuple(opt_order)
+            if opt_tup not in seen and opt_total < (candidates[0][2] or 0) - 1e-6:
+                candidates.append((f'{base_name}+2opt', opt_order, opt_total))
+                seen.add(opt_tup)
 
-    # ---------- 手动排序 / 降级 ----------
-    schemes = _build_order_schemes(
-        list(range(len(poi_coords))), 'multi-manual', '按用户顺序', 'preserved-order')
-    if not schemes:
+        # 按距离矩阵估分排序 → 取前 K 种不同游览顺序
+        candidates.sort(key=lambda x: x[2] or float('inf'))
+        unique_candidates = []
+        seen2 = set()
+        for name, order, total in candidates:
+            tup = tuple(order)
+            if tup not in seen2:
+                seen2.add(tup)
+                unique_candidates.append((name, order, total))
+            if len(unique_candidates) >= K_TOP:
+                break
+
+        _perf['tsp_pool_ms'] = round((_time.perf_counter() - _t1) * 1000, 2)
+        print(f'[multi-poi] TSP 算法候选: {[(n, o) for n, o, _ in unique_candidates]}')
+
+        # 🔴 只对 Top K 种游览顺序做完整 stitch
+        _t2 = _time.perf_counter()
+        raw_schemes = []
+        for algo_name, order_idx, _ in unique_candidates:
+            for m in ALL_MODES:
+                s = _stitch_with_meta(order_idx, m, algo_name)
+                if s:
+                    raw_schemes.append(s)
+
+        _perf['stitch_ms'] = round((_time.perf_counter() - _t2) * 1000, 2)
+        _perf['stitch_count'] = len(raw_schemes)
+
+        if raw_schemes:
+            group_map = {}
+            for s in raw_schemes:
+                ok = '-'.join(str(x) for x in s['visit_order'])
+                if ok not in group_map:
+                    group_map[ok] = {'walk': None, 'metro': None, 'best_score': float('inf')}
+                g = group_map[ok]
+                g[s['routeMode']] = s
+                g['best_score'] = min(g['best_score'], s['score'])
+
+            ordered_groups = sorted(group_map.values(), key=lambda g: g['best_score'])
+
+            result = []
+            for rank, g in enumerate(ordered_groups[:K_TOP], start=1):
+                for m in ['walk', 'metro']:
+                    s = g[m]
+                    if s:
+                        s['rankInMode'] = rank
+                        tag = '·地铁' if m == 'metro' else ''
+                        s['schemeName'] = f"推荐路线{rank}{tag}"
+                        result.append(s)
+
+            # 🆕 性能汇总挂到每个 scheme 里
+            _total_ms = round((_time.perf_counter() - _T_ALL) * 1000, 2)
+            _perf['total_ms'] = _total_ms
+            for s in result:
+                s['algoPerformance'] = dict(_perf)
+            _print_perf_summary(_perf)
+            return {"schemeList": result}
+
+    # ---------- 手动排序：用户自定义顺序 ----------
+    # 走到这里说明 preserved_order=True 或 POI 数量 <= 2
+    _t0m = _time.perf_counter()
+    dist_matrix_manual, _ = _build_pairwise_distances(poi_coords, graph)
+    _perf['dist_matrix_ms'] = round((_time.perf_counter() - _t0m) * 1000, 2)
+
+    _t1m = _time.perf_counter()
+    # Top 1：用户原顺序
+    manual_candidates = [('用户原顺序', list(range(len(poi_coords))), 0)]
+    # Top 2：用户原顺序经过 2-opt 优化（距离矩阵估分）
+    opt_order, opt_total = two_opt(list(range(len(poi_coords))), dist_matrix_manual, 0)
+    if tuple(opt_order) != tuple(range(len(poi_coords))):
+        manual_candidates.append(('用户顺序+2opt优化', opt_order, opt_total))
+    _perf['tsp_pool_ms'] = round((_time.perf_counter() - _t1m) * 1000, 2)
+
+    _t2m = _time.perf_counter()
+    raw_schemes = []
+    for algo_name, order_idx, _ in manual_candidates:
+        for m in ALL_MODES:
+            s = _stitch_with_meta(order_idx, m, algo_name)
+            if s:
+                raw_schemes.append(s)
+    _perf['stitch_ms'] = round((_time.perf_counter() - _t2m) * 1000, 2)
+    _perf['stitch_count'] = len(raw_schemes)
+
+    if not raw_schemes:
         return None
-    return {"schemeList": schemes}
+
+    # 手动模式也按游览顺序配对 → 排序 → 截断
+    group_map = {}
+    for s in raw_schemes:
+        ok = '-'.join(str(x) for x in s['visit_order'])
+        if ok not in group_map:
+            group_map[ok] = {'walk': None, 'metro': None, 'best_score': float('inf')}
+        g = group_map[ok]
+        g[s['routeMode']] = s
+        g['best_score'] = min(g['best_score'], s['score'])
+
+    ordered_groups = sorted(group_map.values(), key=lambda g: g['best_score'])
+
+    result = []
+    for rank, g in enumerate(ordered_groups[:K_TOP], start=1):
+        for m in ['walk', 'metro']:
+            s = g[m]
+            if s:
+                s['rankInMode'] = rank
+                tag = '·地铁' if m == 'metro' else ''
+                if s['tsp_algorithm'] == 'preserved-order':
+                    s['schemeName'] = f"按用户顺序{tag}"
+                else:
+                    s['schemeName'] = f"推荐路线{rank}{tag}"
+                result.append(s)
+
+    _total_ms = round((_time.perf_counter() - _T_ALL) * 1000, 2)
+    _perf['total_ms'] = _total_ms
+    for s in result:
+        s['algoPerformance'] = dict(_perf)
+    _print_perf_summary(_perf)
+    return {"schemeList": result}
+
+
+def _print_perf_summary(p):
+    """打印漂亮的性能对照表到后端控制台（独立辅助函数，纯打印）"""
+    t = p.get('total_ms', 0)
+    dm = p.get('dist_matrix_ms', 0)
+    tp = p.get('tsp_pool_ms', 0)
+    st = p.get('stitch_ms', 0)
+    cnt = p.get('stitch_count', 0)
+    if t < 1:
+        print(f'[multi-poi] ⚡ 性能汇总 (mode={p.get("mode","?")}, 总计 <1ms)')
+        return
+    print('\n' + '=' * 60)
+    print(f'[multi-poi] ⚡ 性能汇总 (mode={p.get("mode","?")}, 总计 {t:.1f}ms)')
+    print('-' * 60)
+    print(f'  🧩 两两距离矩阵 (Dijkstra)  {dm:>8.2f}ms  ({dm/t*100:.0f}%)')
+    print(f'  🧠 TSP 算法池 排序          {tp:>8.2f}ms  ({tp/t*100:.0f}%)')
+    print(f'  🧵 逐段 stitch ({cnt}次)    {st:>8.2f}ms  ({st/t*100:.0f}%)')
+    print('=' * 60 + '\n')
 
 
 def _stitch_segments(graph, coords, order_idx, mode, blocked_segment_id, poi_names=None):
@@ -341,17 +525,8 @@ def _stitch_segments(graph, coords, order_idx, mode, blocked_segment_id, poi_nam
             graph, coords[i], coords[j],
             mode=mode, algorithm='astar',
             blocked_segment_id=blocked_segment_id,
+            verbose=False,
         )
-
-        # 🆕 主模式不通 → 尝试地铁（哪怕用户选了 walk）
-        if piece is None and mode != 'metro':
-            piece = plan_route(
-                graph, coords[i], coords[j],
-                mode='metro', algorithm='astar',
-                blocked_segment_id=blocked_segment_id,
-            )
-            if piece is not None:
-                print(f'[multi-poi] 💡 {from_name}→{to_name} walk 不通，metro 打通了')
 
         if piece is None:
             # 🆕 真的不通 → 明确记录，不造假

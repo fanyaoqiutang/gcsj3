@@ -26,7 +26,12 @@ import Circle from 'ol/style/Circle'
 import Fill from 'ol/style/Fill'
 import Stroke from 'ol/style/Stroke'
 import Text from 'ol/style/Text'
+import Icon from 'ol/style/Icon'
+import RegularShape from 'ol/style/RegularShape'
+
 import Overlay from 'ol/Overlay'
+// 🆕 水墨小游侠角色（用 ES import，Vite 对中文文件名更可靠）
+import ROAMER_IMG from '../漫游.png'
 import { wgs84ToWebMerc, webMercToWgs84 } from '@/utils'
 import { mockPois } from '@/data/mockPois'
 import { fetchScenicPois } from '@/api/scenicPois'
@@ -49,8 +54,7 @@ let routeLayer = null
 let blockedLayer = null
 let detourLayer = null
 let favMarkerLayer = null  // 🌟 收藏 POI 金色光晕层
-let roamMarkerLayer = null // 🧭 路线漫游 marker
-let roamMarkerFeature = null
+
 let routeHighlightLayer = null // 📍 分段路线高亮（RouteSummary 点击节点联动）
 
 const startPoint = ref(null)
@@ -163,14 +167,12 @@ function initMap() {
   startMarkerLayer = new VectorLayer({ source: new VectorSource(), visible: true, properties: { layerId: 'start-marker', label: '起点Marker' } })
   endMarkerLayer   = new VectorLayer({ source: new VectorSource(), visible: true, properties: { layerId: 'end-marker', label: '终点Marker' } })
   planPoiMarkerLayer = new VectorLayer({ source: new VectorSource(), visible: true, properties: { layerId: 'plan-poi-marker', label: '规划途经点Marker' } })
-  planPoiMarkerLayer = new VectorLayer({ source: new VectorSource(), visible: true, properties: { layerId: 'plan-poi-marker', label: '规划途经点Marker' } })
-  planPoiMarkerLayer = new VectorLayer({ source: new VectorSource(), visible: true, properties: { layerId: 'plan-poi-marker', label: '规划途经点Marker' } })
 
   routeLayer       = new VectorLayer({ source: new VectorSource(), visible: true, properties: { layerId: 'route', label: '多方案路线' } })
   blockedLayer     = new VectorLayer({ source: new VectorSource(), visible: true, properties: { layerId: 'blocked', label: '封闭路段' } })
   detourLayer      = new VectorLayer({ source: new VectorSource(), visible: true, properties: { layerId: 'detour', label: '绕行路线' } })
   favMarkerLayer      = new VectorLayer({ source: new VectorSource(), visible: true, properties: { layerId: 'fav-marker', label: '收藏光晕' } })
-  roamMarkerLayer     = new VectorLayer({ source: new VectorSource(), visible: true, properties: { layerId: 'roam-marker', label: '漫游标记' } })
+
   routeHighlightLayer = new VectorLayer({ source: new VectorSource(), visible: true, properties: { layerId: 'route-highlight', label: '分段高亮' } })
   // 🔴 顶层 POI 交互反馈：hover 高亮/筛选淡化/剔除标记（所有视觉反馈都画这里，不再改 poi-marker Feature style）
   poiInteractionLayer = new VectorLayer({ source: new VectorSource(), visible: true, properties: { layerId: 'poi-interaction', label: 'POI交互反馈' } })
@@ -190,7 +192,7 @@ function initMap() {
       wmsWalkRoad, wmsSubwayLine, wmsSubwayStation, wmsScenicPoint,
       // 本地 hitTest 载体 + 业务层
       poiMarkerLayer, routeLayer, detourLayer, blockedLayer,
-      routeHighlightLayer, roamMarkerLayer,
+      routeHighlightLayer,
       // 🔴 顶层交互反馈 + 起终点（视觉上必须在最上面）
       poiInteractionLayer, favMarkerLayer, startMarkerLayer, endMarkerLayer, planPoiMarkerLayer
     ],
@@ -752,28 +754,61 @@ function clearEndpointMarker(which) {
 // clearAll 是 clearRouteAndMarkers 的别名（页面统一调 clearAll）
 const clearAll = clearRouteAndMarkers
 
-// ========== 🧭 路线漫游 marker（TripTimeline 驱动） ==========
+// ========== 🧭 路线漫游标记（Overlay 方式 + CSS 呼吸动效） ==========
+let _roamOverlay = null
+let _roamEl = null
+let _roamLastCoord = null
+let _roamTrailLayer = null
+
 function createRoamMarker(lon, lat) {
-  if (!roamMarkerLayer) return
+  if (!mapInstance) return
   const coord = wgs84ToWebMerc([lon, lat])
-  roamMarkerLayer.getSource().clear()
-  roamMarkerFeature = new Feature({ geometry: new Point(coord) })
-  roamMarkerFeature.setStyle([
-    // 光晕（脉冲感）
-    new Style({ image: new Circle({ radius: 18, fill: new Fill({ color: 'rgba(41,128,185,0.25)' }), stroke: new Stroke({ color: '#2980b9', width: 1.5 }) }), zIndex: 8 }),
-    // 实体圆点
-    new Style({ image: new Circle({ radius: 8, fill: new Fill({ color: '#3498db' }), stroke: new Stroke({ color: '#fff', width: 2.5 }) }), zIndex: 9 })
-  ])
-  roamMarkerLayer.getSource().addFeature(roamMarkerFeature)
+  _roamLastCoord = coord
+
+  // 脚印拖尾层
+  if (!_roamTrailLayer) {
+    _roamTrailLayer = new VectorLayer({ source: new VectorSource(), visible: true, properties: { layerId: 'roam-trail', label: '漫游脚印', zIndex: 15 } })
+    mapInstance.addLayer(_roamTrailLayer)
+  } else {
+    _roamTrailLayer.getSource().clear()
+  }
+
+  // Overlay 方式：圆形裁剪容器 + 水墨小游侠
+  if (_roamOverlay) { mapInstance.removeOverlay(_roamOverlay); _roamOverlay = null }
+  _roamEl = document.createElement('div')
+  _roamEl.className = 'roamer-overlay'
+  _roamEl.innerHTML = `
+    <div class="roamer-circle">
+      <img src="${ROAMER_IMG}" class="roamer-img" alt="">
+    </div>
+  `
+  _roamOverlay = new Overlay({
+    element: _roamEl, positioning: 'bottom-center', stopEvent: false, offset: [0, 0],
+    insertFirst: false
+  })
+  mapInstance.addOverlay(_roamOverlay)
+  _roamOverlay.setPosition(coord)
 }
+
 function updateRoamMarker(lon, lat) {
-  if (!roamMarkerLayer || !roamMarkerFeature) return
+  if (!_roamOverlay) return
   const coord = wgs84ToWebMerc([lon, lat])
-  roamMarkerFeature.getGeometry().setCoordinates(coord)
+  _roamOverlay.setPosition(coord)
+  if (_roamLastCoord && _roamEl) {
+    const dx = coord[0] - _roamLastCoord[0]
+    const dy = coord[1] - _roamLastCoord[1]
+    const dist = Math.hypot(dx, dy)
+    if (dist > 250) {
+      _roamTrailLayer?.getSource()?.addFeature(new Feature({ geometry: new Point(_roamLastCoord), style: new Style({ image: new Circle({ radius: 5, fill: new Fill({ color: 'rgba(60,40,20,0.28)' }) }), zIndex: 14 }) }))
+      _roamLastCoord = coord
+    }
+  }
 }
+
 function clearRoamMarker() {
-  roamMarkerLayer?.getSource().clear()
-  roamMarkerFeature = null
+  if (_roamOverlay && mapInstance) { mapInstance.removeOverlay(_roamOverlay); _roamOverlay = null }
+  _roamEl = null; _roamLastCoord = null
+  _roamTrailLayer?.getSource()?.clear()
 }
 function setClickMode(mode) {
   // 🔒 仅两种合法模式：click-poi（点 POI 弹窗）/ pick-endpoint（拾取起终点）
@@ -896,5 +931,54 @@ defineExpose({
   transform: translate(-50%, -100%);
   pointer-events: auto;
   z-index: 1000;
+}
+
+</style>
+
+<!-- ========== 🧭 水墨小游侠漫游标记（非 scoped！JS 动态创建 DOM 必须全局样式） ========== -->
+<style>
+/* 外层容器：锚点在底部中心，自带投影 */
+.roamer-overlay {
+  position: relative;
+  pointer-events: none;
+  z-index: 9999 !important;
+}
+/* 底部柔和投影（地图不随缩放变形，投影用像素值固定） */
+.roamer-overlay::after {
+  content: '';
+  position: absolute;
+  bottom: -4px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 32px; height: 8px;
+  background: rgba(40, 20, 0, 0.28);
+  border-radius: 50%;
+  filter: blur(3px);
+}
+/* 圆形裁剪容器：浅米底色 + 朱砂红描边 */
+.roamer-circle {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: #f8f2e4;
+  border: 2px solid #c0392b;
+  box-shadow: 0 2px 8px rgba(0,0,0,0.18);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  transform-origin: 50% 96%;
+  animation: roamer-breathe 2.4s ease-in-out infinite;
+}
+/* 角色图片：居中在圆内，保持正立 */
+.roamer-img {
+  height: 40px;
+  width: auto;
+  display: block;
+}
+/* 呼吸微动 */
+@keyframes roamer-breathe {
+  0%, 100% { transform: scale(1); }
+  50%      { transform: scale(1.06); }
 }
 </style>

@@ -26,6 +26,24 @@ def search():
         return jsonify([]), 200
 
 
+@poi_bp.route('/types', methods=['GET'])
+def list_types():
+    """返回非空去重的景点 type 列表（供前端动态构建分类分组）"""
+    try:
+        conn = get_connection()
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT DISTINCT type FROM scenic_spot
+                WHERE type IS NOT NULL AND TRIM(type) != ''
+                ORDER BY type
+            """)
+            rows = cur.fetchall()
+        conn.close()
+        return jsonify([r['type'] for r in rows])
+    except Exception as e:
+        return jsonify([]), 200
+
+
 @poi_bp.route('/list', methods=['GET'])
 def list_all():
     try:

@@ -1,16 +1,10 @@
-﻿<!--
-  【应用根组件】
-  只做路由出口 + 顶部导航栏
-  各页面独立维护自己的左侧参数面板 + 中间地图 + 右侧视图
--->
+﻿<!--   【应用根组件】   只做路由出口 + 顶部导航栏   各页面独立维护自己的左侧参数面板 + 中间地图 + 右侧视图 -->
 <template>
   <div class="app-pages-wrapper">
-
     <!-- ========== 全局路由进度条 + 印章 ========== -->
     <Transition name="rt-fade">
       <div v-if="progress.show" class="rt-bar-wrap">
         <div class="rt-bar" :style="{ width: progress.percent + '%' }"></div>
-        <!-- 印章图标：跟随进度条尾部移动 -->
         <svg
           class="rt-stamp"
           :style="{ left: progress.percent + '%', opacity: progress.stampOpacity }"
@@ -27,15 +21,15 @@
     <nav class="top-nav">
       <div class="nav-brand">🗺️ 蓉城游踪</div>
       <div class="nav-links">
-        <router-link to="/"                class="nav-link" active-class="active">🏠 首页 · 地图总览</router-link>
-        <router-link to="/point-plan"      class="nav-link" active-class="active">📍 单点路径规划</router-link>
+        <router-link to="/" class="nav-link" active-class="active">🏠 首页 · 地图总览</router-link>
+        <router-link to="/point-plan" class="nav-link" active-class="active">📍 单点路径规划</router-link>
         <router-link to="/multi-spot-plan" class="nav-link" active-class="active">🎯 多景点游览</router-link>
         <router-link v-if="store.isDebugMode" to="/dev-performance" class="nav-link dev" active-class="active">🛠️ 开发者工具</router-link>
       </div>
       <div class="nav-toggles">
         <button class="nav-toggle-btn" :class="{ active: store.isDebugMode }"
-          @click="store.toggleDebug()"
-          :title="store.isDebugMode ? '调试模式已开启 · 显示开发者入口' : '调试模式'"
+                @click="store.toggleDebug()"
+                :title="store.isDebugMode ? '调试模式已开启 · 显示开发者入口' : '调试模式'"
         >🛠️ 调试</button>
       </div>
     </nav>
@@ -49,15 +43,68 @@
       </router-view>
     </main>
 
-    <!-- ========== 全局可拖拽悬浮麦克风（ASR 语音指令） + TTS 设置 ========== -->
+    <!-- ========== 全局圆形话筒（ASR 语音指令） ========== -->
     <div
       v-if="!asrHidden"
       class="asr-float-wrap"
+      :class="{ hoverable: !panelOpen }"
       :style="micStyle"
-      @mousedown="onMicDragStart"
     >
-      <div v-if="asrTip" class="asr-tip">{{ asrTip }}</div>
-      <!-- 设置面板 -->
+      <!-- 💬 气泡 -->
+      <transition name="panda-slide">
+        <div v-if="showBubble" class="asr-bubble" :class="{ fail: asrFailed, listen: asrActive }">
+          {{ bubbleText }}
+          <button v-if="bubbleCloseable" class="bubble-close" title="关闭" @click="closePanel">×</button>
+        </div>
+      </transition>
+
+      <!-- 🎤 圆形话筒 -->
+      <button
+        class="asr-mic"
+        :class="{
+          active: asrActive,
+          disabled: ttsSpeaking || panelOpen,
+          dragging: micDragging,
+          locked: panelOpen
+        }"
+        :title="panelOpen ? '面板已打开' : asrActive ? '点我停止收音' : '语音指令 · 单击展开面板，长按可拖动'"
+        @mouseenter="micHovered = true"
+        @mousedown="onMicDown"
+        @mouseup="onMicUp"
+        @mouseleave="onMicLeave"
+      >
+        <svg class="mic-svg" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <rect x="9" y="2" width="6" height="12" rx="3" fill="#7b4fbf" stroke="#6a3fb0" stroke-width="0.5"/>
+          <path d="M5 10C5 13.866 8.13401 17 12 17C15.866 17 19 13.866 19 10" stroke="#7b4fbf" stroke-width="2.2" stroke-linecap="round"/>
+          <line x1="12" y1="17" x2="12" y2="22" stroke="#7b4fbf" stroke-width="2.2" stroke-linecap="round"/>
+          <line x1="9" y1="22" x2="15" y2="22" stroke="#7b4fbf" stroke-width="2.2" stroke-linecap="round"/>
+        </svg>
+        <span v-if="asrActive" class="mic-ring"></span>
+      </button>
+
+      <!-- 🐼 小熊猫 -->
+      <transition name="panda-slide">
+        <div v-if="showPanda" class="asr-panda" :class="pandaMood">
+          <img class="panda-img" :src="pandaImg" alt="小熊猫语音助手" />
+        </div>
+      </transition>
+
+      <!-- ⚙️ 齿轮 -->
+      <button
+        class="asr-gear"
+        :class="{ active: ttsSettingsOpen, disabled: panelOpen }"
+        :title="panelOpen ? '面板已打开' : '朗读设置'"
+        @mousedown.stop="onGearDown"
+        @mouseup.stop="onGearUp"
+      >
+        <svg class="gear-svg" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <path d="M12 15.5C13.933 15.5 15.5 13.933 15.5 12C15.5 10.067 13.933 8.5 12 8.5C10.067 8.5 8.5 10.067 8.5 12C8.5 13.933 10.067 15.5 12 15.5Z" fill="#9a8868"/>
+          <path d="M19.4 13L21 12L19.4 11L18.8 10.4L19.2 9L17.8 8.3L16.8 9.3L16 8.8L15.4 7.4L14 7.8L13.6 6.3L12.2 6.3L11.8 7.8L10.4 7.4L9.8 8.8L9 9.3L8 8.3L6.6 9L7 10.4L6.4 11L5 12L6.4 13L7 13.6L6.6 15L8 15.7L9 14.7L9.8 15.2L10.4 16.6L11.8 16.2L12.2 17.7L13.6 17.7L14 16.2L15.4 16.6L16 15.2L16.8 14.7L17.8 15.7L19.2 15L18.8 13.6L19.4 13Z" fill="#9a8868"/>
+          <circle cx="12" cy="12" r="2.5" fill="#f5ead0"/>
+        </svg>
+      </button>
+
+      <!-- 设置子面板 -->
       <div v-if="ttsSettingsOpen" class="tts-panel" @mousedown.stop>
         <div class="tts-panel-title">🎛️ 朗读效果 <button class="tts-close" @click="ttsSettingsOpen=false">×</button></div>
         <div class="tts-row">
@@ -87,25 +134,40 @@
           <button class="tts-reset" @click="resetTts">↺ 重置</button>
         </div>
       </div>
-      <!-- 麦克风按钮 -->
-      <button
-        class="asr-mic"
-        :class="{ active: asrActive, disabled: ttsSpeaking, dragging: micDragging }"
-        :title="asrActive ? '点我停止收音' : '语音指令 · 可拖动（右键或长按可移动）'"
-        @click="onMicClick"
-      >
-        <span class="mic-icon">{{ asrActive ? '🎙️' : '🎤' }}</span>
-        <span v-if="asrActive" class="mic-ring"></span>
-      </button>
-      <!-- 设置齿轮按钮 -->
-      <button class="asr-gear" :class="{ active: ttsSettingsOpen }" title="朗读设置" @click.stop="ttsSettingsOpen = !ttsSettingsOpen">⚙️</button>
-      <div v-if="asrActive && asrLive" class="asr-live">{{ asrLive }}</div>
 
-      <!-- 手动命令输入框（ASR 网络不通降级） -->
-      <div v-if="asrUnavailable" class="asr-fallback">
-        <input v-model="manualCmd" @keydown="onManualCmdKey" placeholder="打开地铁 / 从宽窄到锦里" class="manual-cmd-input" />
-        <button class="manual-cmd-btn" @click="tryManualCommand()">▶</button>
-        <div class="manual-cmd-hint">语音识别网络不通，输入命令回车执行</div>
+      <!-- 语音输入面板 -->
+      <div v-if="panelOpen" class="asr-panel" @mousedown.stop>
+        <div class="asr-panel-header">
+          <span class="asr-panel-title">🎙️ 语音指令</span>
+          <button class="asr-close" title="关闭" @click="closePanel">×</button>
+        </div>
+        <div class="asr-panel-body">
+          <div class="asr-live-text" style="padding:8px 0 14px;">
+            <template v-if="asrActive">
+              <div style="display:flex;align-items:center;justify-content:space-between;">
+                <span class="live-status">● 正在聆听，请说话…</span>
+                <button class="avp-stop-btn" @click="toggleListen">■ 停止录音</button>
+              </div>
+              <span v-if="asrLive" class="live-content" style="margin-top:6px;">{{ asrLive }}</span>
+            </template>
+            <template v-else>
+              <span class="live-placeholder">🔴 点一下外面的红色话筒开始语音，或直接输入命令</span>
+            </template>
+          </div>
+          <div v-if="asrUnavailable && !asrActive" class="asr-soft-warn">
+            📭 当前无法语音识别，可在下方输入命令
+          </div>
+          <div class="asr-manual-row">
+            <input
+              v-model="manualCmd"
+              @keydown="onManualCmdKey"
+              placeholder="打开地铁 / 从宽窄到锦里 / 地图复位"
+              class="asr-manual-input"
+            />
+            <button class="asr-manual-btn" @click="tryManualCommand()">▶</button>
+          </div>
+          <div class="asr-manual-hint">💡 图层开关 · 地图复位 · 路线清除 · 起终点规划</div>
+        </div>
       </div>
     </div>
   </div>
@@ -119,23 +181,37 @@ import { routerProgress as progress } from '@/router'
 import { hasASR, hasTTS, startListen, stopListen, stopSpeak, speak, getTtsSettings, saveTtsSettings, listVoices } from '@/utils/speech'
 import { parseIntents, initIntentParser } from '@/utils/intentParser'
 import { mockPois } from '@/data/mockPois'
-const store = useGlobalStore()
+import pandaImg from '@/小熊猫.png'
 
-// ========== ASR 状态 ==========
+const store = useGlobalStore()
+const router = useRouter()
+const route = useRoute()
+
+// 公共面板状态
+const panelOpen = ref(false)
+const ttsSettingsOpen = ref(false)
+const anyPanelOpen = computed(() => panelOpen.value || ttsSettingsOpen.value)
+
+function openPanel() { panelOpen.value = true }
+function closePanel() {
+  panelOpen.value = false
+  if (asrActive.value) {
+    stopListen()
+    asrActive.value = false
+    asrLive.value = ''
+  }
+}
+
+// ASR
 const asrActive = ref(false)
-const asrLive   = ref('')
+const asrLive = ref('')
+const asrFailed = ref(false)
 const asrHidden = computed(() => !hasASR())
-// 👇 ASR 网络不通时降级：显示手动命令输入框
 const asrUnavailable = ref(false)
-const manualCmd      = ref('')
-const asrTip    = computed(() => {
-  if (!hasASR()) return null
-  return '💡 Chrome 支持语音指令：打开地铁图层 / 清除路线 / 地图复位'
-})
+const manualCmd = ref('')
 const ttsSpeaking = computed(() => hasTTS() && window.speechSynthesis?.speaking)
 
-// ========== TTS 个性化设置面板 ==========
-const ttsSettingsOpen = ref(false)
+// TTS
 const ttsSettings = reactive(getTtsSettings())
 const zhVoices = computed(() => {
   try { return listVoices() } catch { return [] }
@@ -148,14 +224,18 @@ function resetTts() {
   Object.assign(ttsSettings, { rate: 1.0, pitch: 1.0, volume: 1, voiceName: null })
   saveTts(ttsSettings)
 }
-// 设置变更实时保存
 watch(() => ({ ...ttsSettings }), v => saveTts(v), { deep: true })
 
-// ========== 麦克风拖拽 ==========
+// 公共反馈播报
+const feedbackSpeak = (text) => {
+  if (hasTTS()) speak(text, {}, { profile: 'feedback' })
+}
+
+// 麦克风拖拽
 const MIC_LS_KEY = 'travelmap:micPos'
-const micPos = ref(loadMicPos())   // { top, left } px
+const micPos = ref(loadMicPos())
 const micDragging = ref(false)
-let _dragStart = null               // { startX, startY, startLeft, startTop, moved }
+let _dragStart = null
 
 function loadMicPos() {
   try {
@@ -163,21 +243,20 @@ function loadMicPos() {
     const p = raw ? JSON.parse(raw) : null
     if (p && typeof p.left === 'number' && typeof p.top === 'number') return p
   } catch {}
-  // 默认：右下
   return { right: 16, bottom: 16 }
 }
 const micStyle = computed(() => {
   const p = micPos.value
   const s = { position: 'fixed', zIndex: 999 }
   if (typeof p.left === 'number') s.left = p.left + 'px'
-  if (typeof p.top  === 'number') s.top  = p.top  + 'px'
+  if (typeof p.top === 'number') s.top = p.top + 'px'
   if (typeof p.right === 'number') s.right = p.right + 'px'
   if (typeof p.bottom === 'number') s.bottom = p.bottom + 'px'
   return s
 })
 
 function onMicDragStart(e) {
-  if (e.button !== 0) return
+  if (e.button !== 0 || panelOpen.value) return
   const rect = e.currentTarget.getBoundingClientRect()
   _dragStart = {
     startX: e.clientX, startY: e.clientY,
@@ -192,61 +271,115 @@ function onMicDragMove(e) {
   if (!_dragStart) return
   const dx = e.clientX - _dragStart.startX
   const dy = e.clientY - _dragStart.startY
-  if (Math.abs(dx) > 3 || Math.abs(dy) > 3) _dragStart.moved = true
-  const newLeft = _dragStart.startLeft + dx
-  const newTop  = _dragStart.startTop  + dy
-  micPos.value = { left: newLeft, top: newTop }
+  if (Math.abs(dx) > 4 || Math.abs(dy) > 4) _dragStart.moved = true
+  micPos.value = { left: _dragStart.startLeft + dx, top: _dragStart.startTop + dy }
 }
 function onMicDragEnd() {
   document.removeEventListener('mousemove', onMicDragMove)
   document.removeEventListener('mouseup', onMicDragEnd)
   micDragging.value = false
   if (_dragStart?.moved) {
-    // 夹到视口内，防止拖出屏幕
     const el = document.querySelector('.asr-float-wrap')
     if (el) {
       const r = el.getBoundingClientRect()
-      const clampedLeft = Math.max(0, Math.min(r.left, window.innerWidth  - r.width))
-      const clampedTop  = Math.max(0, Math.min(r.top,  window.innerHeight - r.height))
+      const clampedLeft = Math.max(0, Math.min(r.left, window.innerWidth - r.width))
+      const clampedTop = Math.max(0, Math.min(r.top, window.innerHeight - r.height))
       micPos.value = { left: clampedLeft, top: clampedTop }
     }
     localStorage.setItem(MIC_LS_KEY, JSON.stringify(micPos.value))
   }
   _dragStart = null
 }
-function onMicClick() {
-  console.log('[ASR] 👆 按钮被点击, dragging=', micDragging.value, 'moved=', _dragStart?.moved)
-  if (micDragging.value || _dragStart?.moved) {
-    console.warn('[ASR] 🚫 点击被拦截（检测到拖动）')
-    return  // 拖动不算点击
-  }
-  toggleListen()
+
+// 快速点击公共校验
+const CLICK_MAX_MS = 250
+const CLICK_MAX_PX = 6
+function checkQuickClick(start, e) {
+  const dt = Date.now() - start.t
+  const dx = Math.abs(e.clientX - start.x)
+  const dy = Math.abs(e.clientY - start.y)
+  return dt <= CLICK_MAX_MS && dx <= CLICK_MAX_PX && dy <= CLICK_MAX_PX
 }
 
+// 话筒点击
+const micHovered = ref(false)
+const _micClickStart = { t: 0, x: 0, y: 0 }
+function onMicDown(e) {
+  if (e.button !== 0 || panelOpen.value) return
+  _micClickStart.t = Date.now()
+  _micClickStart.x = e.clientX
+  _micClickStart.y = e.clientY
+  onMicDragStart(e)
+}
+function onMicUp(e) {
+  if (panelOpen.value) return
+  const okClick = checkQuickClick(_micClickStart, e) && !_dragStart?.moved
+  if (okClick && !panelOpen.value) {
+    openPanel()
+    setTimeout(() => toggleListen(), 80)
+  }
+  onMicDragEnd()
+}
+function onMicLeave() { micHovered.value = false }
+
+// 齿轮点击
+const _gearClickStart = { t: 0, x: 0, y: 0 }
+function onGearDown(e) {
+  if (e.button !== 0 || panelOpen.value) return
+  _gearClickStart.t = Date.now()
+  _gearClickStart.x = e.clientX
+  _gearClickStart.y = e.clientY
+}
+function onGearUp(e) {
+  if (checkQuickClick(_gearClickStart, e)) {
+    ttsSettingsOpen.value = !ttsSettingsOpen.value
+  }
+}
+
+// 气泡、熊猫状态
+const showPanda = computed(() => !ttsSettingsOpen.value && (asrActive.value || asrFailed.value))
+const pandaMood = computed(() => {
+  if (asrActive.value) return 'focus'
+  if (asrFailed.value) return 'confuse'
+  return 'happy'
+})
+const showBubble = computed(() => {
+  if (anyPanelOpen.value) return false
+  return asrActive.value || asrFailed.value || micHovered.value
+})
+const bubbleText = computed(() => {
+  if (asrActive.value) return '听你说…'
+  if (asrFailed.value) return '没听清，可以再说一次'
+  return '试试说：打开地铁'
+})
+const bubbleCloseable = computed(() => asrFailed.value)
+
 function toggleListen() {
-  console.log('[ASR] 🔄 toggleListen() 被调用, 当前 active=', asrActive.value, ', hasASR=', hasASR())
+  console.log('[ASR] 🔄 toggleListen() active=', asrActive.value, 'hasASR=', hasASR())
   if (asrActive.value) {
     console.log('[ASR] ⏹️ 停止收音')
-    stopListen(); asrActive.value = false; asrLive.value = ''
+    stopListen()
+    asrActive.value = false
+    asrLive.value = ''
     return
   }
   console.log('[ASR] 🎙️ 准备启动录音…')
-  stopSpeak()  // 互斥：先停 TTS
+  stopSpeak()
   const r = startListen({
     onPartial: (t) => { asrLive.value = t },
-    // 🆕 主回调：任何 final 文本都统一 parseIntents（支持多意图）
     onFinal: (text) => {
       console.log('[ASR] 📞 onFinal:', text)
       asrLive.value = ''
       const intents = parseIntents(text)
       if (intents.length === 0) {
-        speak('抱歉没听懂，试试：地图复位、从宽窄到锦里', {}, { profile: 'feedback' })
+        feedbackSpeak('抱歉没听懂，试试：地图复位、从宽窄到锦里')
       } else {
         intents.forEach(i => handleIntent(i))
       }
-      stopListen(); asrActive.value = false
+      stopListen()
+      asrActive.value = false
     },
-    onMatched: (action) => { handleCommand(action) },  // 兼容兜底
+    onMatched: (action) => { handleCommand(action) }, // 兼容旧匹配，确认不需要时删除
     onStatus: (msg) => {
       console.log('[ASR] 📡 onStatus:', msg)
       if (msg?.includes('网络')) asrUnavailable.value = true
@@ -263,20 +396,14 @@ function toggleListen() {
   }
 }
 
-// ========== 指令分发 ==========
-// 图层名：语音指令里的"地铁"对应 MapContainer 里两个 WMS 图层 + 一个交互点
-//   地铁线路  → gs-subway-line
-//   地铁站点  → gs-subway-station
-//   景点点位  → gs-scenic-point
-//   POI交互层 → poi-marker
+// 指令分发
 const MAP_LAYER = {
-  subwayLine:    'gs-subway-line',
+  subwayLine: 'gs-subway-line',
   subwayStation: 'gs-subway-station',
-  scenicPoint:   'gs-scenic-point',
-  poiMarker:     'poi-marker',
+  scenicPoint: 'gs-scenic-point',
+  poiMarker: 'poi-marker',
 }
 
-/** 手动输入命令 → parseIntents（和 ASR 统一入口） */
 function tryManualCommand() {
   const t = manualCmd.value.trim()
   if (!t) return false
@@ -287,115 +414,152 @@ function tryManualCommand() {
     manualCmd.value = ''
     return true
   }
-  speak('抱歉没听懂，试试：打开地铁、从宽窄到锦里', {}, { profile: 'feedback' })
+  feedbackSpeak('抱歉没听懂，试试：打开地铁、从宽窄到锦里')
   return false
 }
 function onManualCmdKey(e) { if (e.key === 'Enter') tryManualCommand() }
 
-/** 🧠 统一意图分发入口（6 种） */
 function handleIntent(r) {
-  if (!r) return speak('抱歉没听懂', {}, { profile: 'feedback' })
+  if (!r) return feedbackSpeak('抱歉没听懂')
   const { intent, slots } = r
   console.log('[意图处理] 🎯', intent, slots)
   const bridge = window.__mapBridge
-  const ok  = (m) => hasTTS() && speak(m, {}, { profile: 'feedback' })
-  const warn= (m) => { console.warn(m); hasTTS() && speak(m, {}, { profile: 'feedback' }) }
+  const warn = (msg) => { console.warn(msg); feedbackSpeak(msg) }
+
   switch (intent) {
     case 'layer-control': {
       if (!bridge) return warn('地图未加载')
       const all = slots.target === 'all'
-      if (slots.target === 'metro' || all) { bridge.setLayerVisible(MAP_LAYER.subwayLine, slots.action==='on'); bridge.setLayerVisible(MAP_LAYER.subwayStation, slots.action==='on') }
-      if (slots.target === 'poi'   || all) { bridge.setLayerVisible(MAP_LAYER.scenicPoint, slots.action==='on'); bridge.setLayerVisible(MAP_LAYER.poiMarker, slots.action==='on') }
-      ok(`好的，${slots.action==='on'?'打开':'关闭'}${all?'所有图层':slots.target==='metro'?'地铁':'景点'}`)
+      if (slots.target === 'metro' || all) {
+        bridge.setLayerVisible(MAP_LAYER.subwayLine, slots.action === 'on')
+        bridge.setLayerVisible(MAP_LAYER.subwayStation, slots.action === 'on')
+      }
+      if (slots.target === 'poi' || all) {
+        bridge.setLayerVisible(MAP_LAYER.scenicPoint, slots.action === 'on')
+        bridge.setLayerVisible(MAP_LAYER.poiMarker, slots.action === 'on')
+      }
+      feedbackSpeak(`好的，${slots.action === 'on' ? '打开' : '关闭'}${all ? '所有图层' : slots.target === 'metro' ? '地铁' : '景点'}`)
       break
     }
     case 'map-control': {
       if (!bridge) return warn('地图未加载')
-      if (slots.action === 'reset')       { bridge.resetView(); ok('好的，地图已复位') }
-      if (slots.action === 'clear-route') { bridge.clearRouteAndMarkers(); ok('好的，路线已清除') }
+      if (slots.action === 'reset') {
+        bridge.resetView()
+        feedbackSpeak('好的，地图已复位')
+      }
+      if (slots.action === 'clear-route') {
+        bridge.clearRouteAndMarkers()
+        feedbackSpeak('好的，路线已清除')
+      }
       break
     }
     case 'travel-mode': {
       store.setTravelMode?.(slots.mode)
       window.dispatchEvent(new CustomEvent('intent:travel-mode', { detail: slots.mode }))
-      ok(slots.mode==='metro' ? '好的，切换为地铁加步行模式' : '好的，切换为纯步行模式')
+      feedbackSpeak(slots.mode === 'metro' ? '好的，切换为地铁加步行模式' : '好的，切换为纯步行模式')
       break
     }
     case 'time-budget': {
       store.setTimeBudget?.(slots.minutes)
       window.dispatchEvent(new CustomEvent('intent:time-budget', { detail: { minutes: slots.minutes } }))
-      ok(`好的，设置时长上限 ${slots.minutes} 分钟`)
+      feedbackSpeak(`好的，设置时长上限 ${slots.minutes} 分钟`)
       break
     }
     case 'plan-route': {
       store.setSelectedStart(slots.start)
       store.setSelectedEnd(slots.end)
       console.log('[意图处理] 📍 起终点:', slots.start.name, '→', slots.end.name)
-      // 🆕 地图联动
       if (bridge) {
         bridge.setEndpointMarker('start', slots.start.lon, slots.start.lat)
-        bridge.setEndpointMarker('end',   slots.end.lon,   slots.end.lat)
+        bridge.setEndpointMarker('end', slots.end.lon, slots.end.lat)
         bridge.fitToEndpoints(slots.start, slots.end)
       }
-      // 🆕 路由跳到单点规划页
-      const router = useRouter(); const route = useRoute()
       if (route.path !== '/point-plan') {
         console.log('[意图处理] 🧭 路由跳转 /point-plan')
         setTimeout(() => router.push({ path: '/point-plan' }), 800)
       }
-      ok(`好的，起点${slots.start.name}，终点${slots.end.name}`)
+      feedbackSpeak(`好的，起点${slots.start.name}，终点${slots.end.name}`)
       break
     }
     case 'multi-poi': {
       store.clearMultiPoi()
       slots.pois.forEach(p => store.addMultiPoi(p))
-      const names = slots.pois.map(p=>p.name).join('、')
-      console.log('[意图处理] 🎯 多景点:', names, slots.ordered?'（按顺序）':'')
-      // 🆕 地图联动
+      const names = slots.pois.map(p => p.name).join('、')
+      console.log('[意图处理] 🎯 多景点:', names, slots.ordered ? '（按顺序）' : '')
       if (bridge) bridge.fitToPoiList(slots.pois)
-      // 🆕 路由跳到多景点页
-      const router = useRouter(); const route = useRoute()
       if (route.path !== '/multi-spot-plan') {
         console.log('[意图处理] 🧭 路由跳转 /multi-spot-plan')
         setTimeout(() => router.push({ path: '/multi-spot-plan' }), 800)
       }
-      ok(`好的，已添加 ${slots.pois.length} 个景点：${names}${slots.ordered?'，已按顺序排列':''}`)
+      feedbackSpeak(`好的，已添加 ${slots.pois.length} 个景点：${names}${slots.ordered ? '，已按顺序排列' : ''}`)
       break
     }
-    default: warn('抱歉还不会处理这个指令')
+    default:
+      warn('抱歉还不会处理这个指令')
   }
 }
 
-/** 旧 handleCommand：固定 action 字符串兜底（speech.js matchCommand 匹配到时走） */
+// 旧兼容分支，确认不需要可以删除整个函数
 function handleCommand(action) {
   console.log('[兼容指令] action=', action)
-  const bridge = window.__mapBridge; if (!bridge) return
-  if (action === 'layer:metro:on')  { bridge.setLayerVisible(MAP_LAYER.subwayLine,true);  bridge.setLayerVisible(MAP_LAYER.subwayStation,true);  speak('好的，地铁已打开', {}, { profile: 'feedback' }) }
-  if (action === 'layer:metro:off') { bridge.setLayerVisible(MAP_LAYER.subwayLine,false); bridge.setLayerVisible(MAP_LAYER.subwayStation,false); speak('好的，地铁已关闭', {}, { profile: 'feedback' }) }
-  if (action === 'layer:poi:on')    { bridge.setLayerVisible(MAP_LAYER.scenicPoint,true);   bridge.setLayerVisible(MAP_LAYER.poiMarker,true);      speak('好的，景点已打开', {}, { profile: 'feedback' }) }
-  if (action === 'layer:poi:off')   { bridge.setLayerVisible(MAP_LAYER.scenicPoint,false);  bridge.setLayerVisible(MAP_LAYER.poiMarker,false);     speak('好的，景点已关闭', {}, { profile: 'feedback' }) }
-  if (action === 'layer:all:off')   { Object.values(MAP_LAYER).forEach(id => bridge.setLayerVisible(id,false)); speak('好的，所有图层已关闭', {}, { profile: 'feedback' }) }
-  if (action === 'route:clear')     { bridge.clearRouteAndMarkers(); speak('好的，路线已清除', {}, { profile: 'feedback' }) }
-  if (action === 'map:reset')       { bridge.resetView(); speak('好的，地图已复位', {}, { profile: 'feedback' }) }
+  const bridge = window.__mapBridge
+  if (!bridge) return
+  if (action === 'layer:metro:on') {
+    bridge.setLayerVisible(MAP_LAYER.subwayLine, true)
+    bridge.setLayerVisible(MAP_LAYER.subwayStation, true)
+    feedbackSpeak('好的，地铁已打开')
+  }
+  if (action === 'layer:metro:off') {
+    bridge.setLayerVisible(MAP_LAYER.subwayLine, false)
+    bridge.setLayerVisible(MAP_LAYER.subwayStation, false)
+    feedbackSpeak('好的，地铁已关闭')
+  }
+  if (action === 'layer:poi:on') {
+    bridge.setLayerVisible(MAP_LAYER.scenicPoint, true)
+    bridge.setLayerVisible(MAP_LAYER.poiMarker, true)
+    feedbackSpeak('好的，景点已打开')
+  }
+  if (action === 'layer:poi:off') {
+    bridge.setLayerVisible(MAP_LAYER.scenicPoint, false)
+    bridge.setLayerVisible(MAP_LAYER.poiMarker, false)
+    feedbackSpeak('好的，景点已关闭')
+  }
+  if (action === 'layer:all:off') {
+    Object.values(MAP_LAYER).forEach(id => bridge.setLayerVisible(id, false))
+    feedbackSpeak('好的，所有图层已关闭')
+  }
+  if (action === 'route:clear') {
+    bridge.clearRouteAndMarkers()
+    feedbackSpeak('好的，路线已清除')
+  }
+  if (action === 'map:reset') {
+    bridge.resetView()
+    feedbackSpeak('好的，地图已复位')
+  }
 }
 
-// 提供给子组件 MapContainer 注册自己
 onMounted(() => {
   window.__mapBridge = window.__mapBridge || {}
   initIntentParser(mockPois)
   console.log('[NLU] ✅ intentParser 初始化完成，POI 数量:', mockPois.length)
+  window.addEventListener('keydown', onKey)
+})
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKey)
+  stopListen()
+  stopSpeak()
 })
 
-// ESC 快捷退出收音
 function onKey(e) {
   if (e.key === 'Escape') {
-    if (asrActive.value) { stopListen(); asrActive.value = false; asrLive.value = '' }
-    // 🔴 ESC 退出选点模式（单点规划页生效）
+    if (asrActive.value) {
+      stopListen()
+      asrActive.value = false
+      asrLive.value = ''
+    }
     if (store.isSelectPointMode) store.toggleSelectPoint()
   }
 }
-onMounted(() => window.addEventListener('keydown', onKey))
-onUnmounted(() => { window.removeEventListener('keydown', onKey); stopListen(); stopSpeak() })
 </script>
 
 <style scoped>
@@ -423,18 +587,10 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey); stopListen(); 
 .nav-toggle-btn:hover { border-color: var(--color-primary); }
 .nav-toggle-btn.active { background: var(--color-primary); border-color: var(--color-primary); color: #fff; }
 
-.select-banner {
-  height: 30px; background: #fff5f5; border-bottom: 1px solid var(--color-primary);
-  display: flex; align-items: center; justify-content: space-between;
-  padding: 0 20px; font-size: 12px; color: var(--color-primary); font-weight: 600;
-}
-.banner-close { border: none; background: transparent; cursor: pointer; font-size: 13px; color: var(--color-primary); opacity: 0.6; }
-.banner-close:hover { opacity: 1; }
-
 .page-container { flex: 1; overflow: hidden; position: relative; }
 .page-container.has-banner { height: calc(100% - 82px); }
 
-/* ========== 路由进度条 ========== */
+/* 路由进度条 */
 .rt-bar-wrap {
   position: fixed; top: 0; left: 0; right: 0; z-index: 9999;
   height: 3px; background: #f8e2de; pointer-events: none;
@@ -456,7 +612,7 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey); stopListen(); 
 .rt-fade-enter-active, .rt-fade-leave-active { transition: opacity 0.3s; }
 .rt-fade-enter-from, .rt-fade-leave-to { opacity: 0; }
 
-/* ========== 页面转场（仅 opacity + 微缩放，禁止 transform 大幅位移） ========== */
+/* 页面转场 */
 .page-fade-enter-active {
   transition: opacity 0.35s ease-out, transform 0.35s ease-out;
 }
@@ -465,113 +621,300 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey); stopListen(); 
 }
 .page-fade-enter-from {
   opacity: 0;
-  transform: scale(var(3--page-transition-scale, 0.96));
+  transform: scale(var(--page-transition-scale, 0.96));
 }
 .page-fade-leave-to {
   opacity: 0;
   transform: scale(var(--page-transition-scale, 0.96));
 }
 
-/* ========== 悬浮麦克风（可拖拽） ========== */
+/* 语音指令 */
 .asr-float-wrap {
-  display: flex; flex-direction: column; align-items: flex-end; gap: 6px;
-  user-select: none;    /* 拖拽时禁止选中文字 */
-  touch-action: none;   /* 移动端触摸拖拽 */
-  cursor: grab;
-}
-.asr-float-wrap:active { cursor: grabbing; }
-.asr-tip {
-  font-size: 11px; color: #888;
-  background: rgba(255,255,255,0.9);
-  padding: 4px 8px; border-radius: 4px;
-  border: 1px dashed #e0d6c7;
-  max-width: 200px;
-}
-.asr-mic {
+  user-select: none;
+  touch-action: none;
+  font-family: inherit;
   position: relative;
-  width: 44px; height: 44px; border-radius: 50%;
-  border: none; cursor: pointer;
-  background: linear-gradient(135deg, #c44536, #8b2c20);
-  color: #fff;
-  box-shadow: 0 2px 10px rgba(196,69,54,0.4);
+  width: 132px;
+  height: 56px;
+}
+
+.asr-mic {
+  position: absolute;
+  width: 56px; height: 56px; border-radius: 50%;
+  border: 3px solid #d4a847;
+  cursor: pointer;
+  background: radial-gradient(circle at 38% 28%, #e85a48, #b63020 55%, #8a1f15 100%);
+  box-shadow:
+    inset 0 3px 6px rgba(255,255,255,0.28),
+    inset 0 -3px 8px rgba(0,0,0,0.22),
+    0 4px 14px rgba(138,31,21,0.5);
   display: flex; align-items: center; justify-content: center;
-  transition: transform 0.15s, box-shadow 0.15s;
+  transition: transform 0.15s;
+  z-index: 2;
 }
-.asr-mic:hover { transform: scale(1.08); }
-.asr-mic.dragging { cursor: grabbing; transform: scale(0.95); opacity: 0.85; }
-.asr-mic.active {
-  background: linear-gradient(135deg, #e74c3c, #c0392b);
-  box-shadow: 0 2px 16px rgba(231,76,60,0.6);
-}
-.asr-mic.disabled { opacity: 0.4; cursor: not-allowed; }
-.mic-icon { font-size: 18px; }
+.asr-mic:hover     { transform: scale(1.06); }
+.asr-mic.dragging  { cursor: grabbing; transform: scale(0.9); opacity: 0.8; }
+.asr-mic.active    { animation: mic-breathe 1.6s ease-in-out infinite; }
+.asr-mic.locked    { opacity: 0.55; cursor: default; }
+.asr-mic.disabled  { opacity: 0.5; cursor: not-allowed; }
+
+.mic-svg { width: 28px; height: 28px; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.2)); }
 .mic-ring {
-  position: absolute; inset: -4px;
-  border-radius: 50%;
-  border: 2px solid rgba(196,69,54,0.5);
+  position: absolute; inset: -6px; border-radius: 50%;
+  border: 2px solid rgba(196,69,54,0.6);
   animation: mic-pulse 1.2s infinite ease-out;
 }
 @keyframes mic-pulse {
   0%   { transform: scale(1);   opacity: 0.8; }
   100% { transform: scale(1.8); opacity: 0;   }
 }
-.asr-live {
-  background: rgba(255,255,255,0.96);
-  border: 1px solid var(--color-primary, #c44536);
-  border-radius: 6px; padding: 6px 12px;
-  font-size: 12px; color: var(--color-text, #333);
-  min-width: 140px; max-width: 240px;
-  box-shadow: 0 2px 6px rgba(0,0,0,0.1);
+@keyframes mic-breathe {
+  0%, 100% { transform: scale(1); }
+  50%      { transform: scale(1.05); }
 }
 
-/* 手动命令输入框（ASR 降级） */
-.asr-fallback {
-  position: absolute; bottom: 54px; right: 0; width: 280px;
-  background: #fff; border: 1px solid var(--color-primary, #c44536);
-  border-radius: 8px; padding: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.15);
-}
-.manual-cmd-input { width: calc(100% - 40px); padding: 6px 8px; border: 1px solid #ddd; border-radius: 6px 0 0 6px; font-size: 12px; outline: none; margin-left: -1px; }
-.manual-cmd-input:focus { border-color: var(--color-primary, #c44536); }
-.manual-cmd-btn { width: 32px; padding: 6px 0; border: 1px solid var(--color-primary, #c44536); background: var(--color-primary, #c44536); color: #fff; border-radius: 0 6px 6px 0; cursor: pointer; font-size: 14px; }
-.manual-cmd-btn:hover { background: #8b2c20; }
-.manual-cmd-hint { font-size: 10px; color: #c44536; margin-top: 4px; text-align: center; }
-
-/* 齿轮按钮 */
 .asr-gear {
-  position: absolute; top: -6px; right: -6px;
-  width: 20px; height: 20px; border-radius: 50%;
-  border: none; cursor: pointer; font-size: 11px;
-  background: #fff; border: 1px solid #ddd;
+  position: absolute;
+  left: 60px; top: 16px;
+  width: 24px; height: 24px; border-radius: 50%;
+  border: 1px solid rgba(120,100,80,0.35);
+  background: rgba(255,255,255,0.65);
+  cursor: pointer;
   display: flex; align-items: center; justify-content: center;
-  box-shadow: 0 1px 3px rgba(0,0,0,0.15);
-  transition: transform 0.2s;
+  backdrop-filter: blur(4px);
+  box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+  transition: transform 0.15s, background 0.15s;
+  z-index: 1;
 }
-.asr-gear:hover { transform: rotate(45deg); }
-.asr-gear.active { background: var(--color-primary, #c44536); color: #fff; border-color: var(--color-primary, #c44536); }
+.asr-gear:hover:not(.disabled) { transform: scale(1.12); background: rgba(255,255,255,0.9); }
+.asr-gear.active { box-shadow: 0 0 0 2px #c44536; background: #fff; }
+.asr-gear.disabled { opacity: 0.4; cursor: default; }
+.gear-svg { width: 14px; height: 14px; opacity: 0.7; }
 
-/* 设置面板 */
-.tts-panel {
-  position: absolute; bottom: 54px; right: 0;
-  width: 240px; background: #fff;
-  border-radius: 10px; border: 1px solid #e8ddd0;
-  box-shadow: 0 4px 18px rgba(0,0,0,0.15);
-  padding: 14px 16px; z-index: 1000;
+.asr-bubble {
+  position: absolute;
+  left: -150px; top: 12px;
+  width: max-content;
+  min-width: 110px;
+  max-width: 220px;
+  background: rgba(255,255,255,0.92);
+  backdrop-filter: blur(6px);
+  border-radius: 14px;
+  padding: 6px 12px;
   font-size: 12px;
+  color: #5a4a3a;
+  white-space: normal;
+  word-break: normal;
+  line-height: 1.5;
+  z-index: 4;
 }
-.tts-panel-title { display: flex; justify-content: space-between; align-items: center; font-weight: 700; margin-bottom: 10px; color: var(--color-text, #333); }
-.tts-close { border: none; background: transparent; cursor: pointer; font-size: 18px; color: #999; line-height: 1; }
-.tts-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
-.tts-row label { width: 36px; color: var(--color-text-sub, #666); flex-shrink: 0; }
-.tts-row input[type=range] { flex: 1; accent-color: var(--color-primary, #c44536); }
-.tts-row select { flex: 1; padding: 3px 6px; border-radius: 4px; border: 1px solid #ddd; font-size: 11px; background: #fff; }
-.tts-val { width: 36px; text-align: right; color: var(--color-primary, #c44536); font-variant-numeric: tabular-nums; }
-.tts-actions { display: flex; gap: 8px; margin-top: 10px; }
+.asr-bubble.listen { color: #c44536; font-weight: 600; }
+.asr-bubble.fail   { color: #8a5a30; }
+
+.bubble-close {
+  margin-left: 6px;
+  border: none; background: transparent;
+  color: #aaa; font-size: 12px; font-weight: 700; line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
+}
+.bubble-close:hover { color: #c44536; }
+
+.asr-panda {
+  position: absolute;
+  left: 88px; top: 12px;
+  width: 40px; height: 40px;
+  border-radius: 50%;
+  overflow: hidden;
+  border: 1.5px solid #d4a847;
+  box-shadow: 0 2px 8px rgba(0,0,0,0.2);
+  background: #fff8e8;
+  z-index: 4;
+  pointer-events: none;
+}
+.panda-img {
+  width: 100%; height: 100%;
+  object-fit: contain;
+  display: block;
+  animation: panda-tilt 2.4s ease-in-out infinite;
+}
+@keyframes panda-tilt {
+  0%, 100% { transform: rotate(-3deg) scale(1); }
+  50%      { transform: rotate(3deg)  scale(1.04); }
+}
+
+.panda-slide-enter-active, .panda-slide-leave-active {
+  transition: transform 0.25s ease-out, opacity 0.2s;
+}
+.panda-slide-enter-from, .panda-slide-leave-to {
+  transform: scale(0.8); opacity: 0;
+}
+
+.asr-panel {
+  position: absolute;
+  left: 0; top: 64px;
+  width: 300px;
+  background: var(--color-card, #fffaf3);
+  border: 1px solid var(--color-border, #e8ddd0);
+  border-radius: 10px;
+  box-shadow: 0 6px 24px rgba(139,44,32,0.18);
+  overflow: hidden;
+  user-select: auto;
+  z-index: 5;
+}
+.asr-panel-header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 10px 12px;
+  background: linear-gradient(90deg, #fdf3ee, #fff);
+  border-bottom: 1px solid var(--color-border, #e8ddd0);
+}
+.asr-panel-title {
+  font-size: 13px; font-weight: 700;
+  color: var(--color-primary, #c44536);
+  letter-spacing: 0.5px;
+}
+.asr-close {
+  width: 22px; height: 22px; border-radius: 50%;
+  border: none; background: transparent;
+  cursor: pointer; font-size: 16px; color: #888; line-height: 1;
+  display: flex; align-items: center; justify-content: center;
+  transition: all 0.15s;
+}
+.asr-close:hover { background: rgba(0,0,0,0.06); color: var(--color-primary, #c44536); }
+
+.tts-panel {
+  position: absolute;
+  left: 132px; top: 44px;
+  width: 220px;
+  box-sizing: border-box;
+  background: #fffaf3;
+  border: 1px solid #e8ddd0;
+  border-radius: 10px;
+  box-shadow: 0 6px 24px rgba(139,44,32,0.18);
+  padding: 14px 14px 12px 14px;
+  z-index: 6;
+  overflow: hidden;
+}
+.tts-panel-title {
+  font-size: 12px; font-weight: 700;
+  color: #c44536;
+  display: flex; align-items: center; justify-content: space-between;
+  margin-bottom: 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid #e8ddd0;
+}
+.tts-close {
+  border: none; background: transparent;
+  color: #888; font-size: 16px; cursor: pointer; line-height: 1;
+}
+.tts-close:hover { color: #c44536; }
+.tts-row {
+  display: flex; align-items: center; gap: 8px;
+  margin-bottom: 9px;
+}
+.tts-row label {
+  width: 26px; font-size: 11px; color: #666; flex-shrink: 0;
+  letter-spacing: 1px;
+}
+.tts-row input[type=range] {
+  flex: 1; accent-color: #c44536; height: 4px;
+  min-width: 0;
+}
+.tts-row select {
+  flex: 1; padding: 4px 6px; border-radius: 4px;
+  border: 1px solid #ddd; font-size: 11px; background: #fff;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tts-val {
+  width: 34px; text-align: right; font-size: 11px;
+  color: #c44536; font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+.tts-actions {
+  display: flex; gap: 8px; margin-top: 14px;
+}
 .tts-test, .tts-reset {
   flex: 1; padding: 6px 0; border-radius: 6px; border: none;
-  cursor: pointer; font-size: 12px; font-weight: 600;
+  cursor: pointer; font-size: 11px; font-weight: 600; font-family: inherit;
 }
-.tts-test { background: var(--color-primary, #c44536); color: #fff; }
-.tts-test:hover { opacity: 0.88; }
-.tts-reset { background: #f5f0e8; color: var(--color-text-sub, #666); border: 1px solid #e0d6c7; }
-.tts-reset:hover { background: #ece4d6; }
+.tts-test  { background: #c44536; color: #fff; }
+.tts-test:hover  { opacity: 0.88; }
+.tts-reset { background: #fff; color: #666; border: 1px solid #e0d6c7; }
+.tts-reset:hover { background: #f5f0e8; }
+
+.asr-panel-body { padding: 14px 14px 12px; }
+.asr-live-text {
+  flex: 1; min-width: 0;
+  font-size: 12px;
+}
+.live-status { color: var(--color-primary, #c44536); font-weight: 600; }
+.live-content {
+  display: block; margin-top: 4px;
+  color: var(--color-text, #333);
+  word-break: break-all;
+  line-height: 1.5;
+}
+.live-placeholder { color: #aaa; font-style: italic; }
+
+.avp-stop-btn {
+  padding: 4px 10px;
+  border: 1px solid #c44536;
+  border-radius: 14px;
+  background: #fff;
+  color: #c44536;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  font-family: inherit;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.avp-stop-btn:hover { background: #c44536; color: #fff; }
+
+.asr-soft-warn {
+  font-size: 11px;
+  color: #8a7a68;
+  background: #faf6ef;
+  border-radius: 5px;
+  padding: 6px 10px;
+  margin-bottom: 10px;
+  line-height: 1.5;
+}
+
+.asr-manual-row {
+  display: flex; gap: 0;
+  border: 1px solid var(--color-border, #e0d6c7);
+  border-radius: 6px;
+  overflow: hidden;
+  margin-bottom: 6px;
+  background: #fff;
+}
+.asr-manual-row:focus-within { border-color: var(--color-primary, #c44536); }
+.asr-manual-input {
+  flex: 1; padding: 7px 10px;
+  border: none; outline: none;
+  font-size: 12px;
+  background: transparent;
+  font-family: inherit;
+}
+.asr-manual-input::placeholder { color: #bbb; }
+.asr-manual-btn {
+  padding: 0 14px;
+  border: none;
+  background: var(--color-primary, #c44536);
+  color: #fff;
+  font-size: 12px; font-weight: 600;
+  cursor: pointer;
+  font-family: inherit;
+  transition: background 0.15s;
+}
+.asr-manual-btn:hover { background: #8b2c20; }
+.asr-manual-hint {
+  font-size: 10px;
+  color: #b5a48e;
+  line-height: 1.4;
+}
 </style>

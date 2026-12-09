@@ -107,7 +107,25 @@
         ref="mapRef"
         @points-picked="onPointsPicked"
         @poi-click="onPoiClick"
-      />
+      >
+        <!-- 🆕 统一 POI 浮层弹窗（通过 Overlay 跟随地图点位） -->
+        <template #poi-popup>
+          <PoiPopupCard
+            :poi-data="currentPoi"
+            :visible="!!currentPoi"
+            mode="point-plan"
+            @close="closePopup"
+            @set-start="() => setPoiAs('start')"
+            @set-end="() => setPoiAs('end')"
+          />
+        </template>
+      </MapContainer>
+
+      <!-- 🎯 右上角地图控件：仅保留复位 -->
+      <div class="map-controls">
+        <button class="ctrl-btn" title="🎯 复位到成都" @click="handleResetView">🎯</button>
+      </div>
+
       <!-- 选点模式提示条（贴地图顶部） -->
       <div v-if="store.isSelectPointMode" class="pick-hint">
         📍 选点模式：在地图上点击「起点」位置 → 再点击「终点」位置
@@ -181,40 +199,21 @@
       </div>
     </aside>
 
-    <!-- ========== POI 便利贴弹窗（右下，点击地图 POI 弹出） ========== -->
-    <div v-if="showPoiPopup" class="poi-popup sticky-card">
-      <button class="popup-close" @click="showPoiPopup=false">✕</button>
-      <img v-if="currentPoi?.imageUrl" :src="currentPoi.imageUrl" class="poi-img" />
-      <div class="poi-title-row">
-        <h3>{{ currentPoi?.name }}</h3>
-        <button class="tts-btn" :class="{ speaking: ttsSpeaking }"
-          :title="ttsSpeaking ? '⏹️ 停止播报' : '🔊 朗读景点介绍'"
-          @click="toggleSpeakPoi">
-          {{ ttsSpeaking ? '⏹️' : '🔊' }}
-        </button>
-      </div>
-      <p class="poi-desc">{{ currentPoi?.description }}</p>
-      <div class="poi-meta">
-        <span>👥 人流 {{ currentPoi?.crowdIndex }}/5</span>
-        <span>⏱️ 停留 {{ currentPoi?.stayDuration }}min</span>
-      </div>
-      <div class="popup-btns">
-        <button class="btn-primary" @click="setPoiAs('start')">📍 设为起点</button>
-        <button class="btn-secondary" @click="setPoiAs('end')">🎯 设为终点</button>
-      </div>
-    </div>
+
   </div>
 </template>
 
 <script setup>
 import { ref, watch, computed, onMounted } from 'vue'
 import MapContainer from '@/components/MapContainer.vue'
+import PoiPopupCard from '@/components/PoiPopupCard.vue'
 import RouteSummary from '@/components/RouteSummary.vue'
 import { useGlobalStore } from '@/store'
 import { routeApi } from '@/api/route'
 import { wgs84ToWebMerc } from '@/utils'
 import { fetchScenicPois } from '@/api/scenicPois'
 import { speak, stopSpeak } from '@/utils/speech'
+// 🆕 切换出行方式 / 封闭道路 → 自动重规划，保证左右同步
 
 // 🎯 GeoServer WFS 拉取的景点候选（失败自动降级 mockPois）
 const allPois = ref([])
@@ -323,7 +322,13 @@ function clearEp(which) {
   mapRef.value?.clearAll?.()
 }
 
-// 🗑️ 完整清空：起终点 + 搜索框 + 路线 + 右侧结果 + 地图所有 marker
+// 🎯 仅复位视角到成都中心 + 关闭弹窗
+function handleResetView() {
+  closePopup?.()
+  mapRef.value?.resetView?.()
+}
+
+// 🗑️ 完整清空：起终点 + 搜索框 + 路线 + 复位视角
 function doClearAll() {
   store.clearEndpoints()
   kwStart.value = ''
@@ -333,6 +338,13 @@ function doClearAll() {
   store.setCurrentScheme('')
   blockedSel.value = ''
   mapRef.value?.clearAll?.()
+}
+
+// 右上角 ⟳ 按钮：清空 + 复位视角
+function handleRefresh() {
+  closePopup?.()
+  doClearAll()
+  mapRef.value?.resetView?.()
 }
 
 function onBlurField() {
@@ -346,6 +358,11 @@ const blockedSel = ref('')
 const rightTab = ref('list')
 const loading = ref(false)
 const schemeList = ref([])
+
+// 🆕 切换出行方式 / 封闭道路 → 自动重规划，保证左右同步
+watch(travelMode,     () => { if (store.selectedStart && store.selectedEnd) handlePlan() })
+watch(blockedSel,     () => { if (store.selectedStart && store.selectedEnd) handlePlan() })
+
 
 // ========== 页面初始化 ==========
 onMounted(() => {
@@ -369,15 +386,14 @@ function onPointsPicked({ start, end }) {
   if (start) store.setSelectedStart({ name: '起点', lon: start[0], lat: start[1] })
   if (end)   store.setSelectedEnd({ name: '终点', lon: end[0], lat: end[1] })
 }
-// ========== POI 便利贴弹窗 ==========
+// ========== POI 悬浮卡片 ==========
 const showPoiPopup = ref(false)
 const currentPoi = ref(null)
-
 function onPoiClick(poiData) {
   currentPoi.value = poiData
   showPoiPopup.value = true
-  // 如果当前正在选起点/终点模式，弹窗打开后也可以直接从弹窗按钮设
 }
+function closePopup() { currentPoi.value = null; showPoiPopup.value = false }
 
 // ========== TTS 播报 ==========
 const ttsSpeaking = ref(false)
@@ -583,8 +599,22 @@ async function handlePlan() {
   box-shadow:0 2px 8px rgba(156,56,56,0.3);
   z-index:10;
 }
-/* plan-center 需要 position:relative 让 pick-hint 绝对定位 */
+/* plan-center 需要 position:relative 让 pick-hint / map-controls 绝对定位 */
 .plan-center { position:relative; }
+
+/* 右上角地图控件（🎯 复位） */
+.map-controls {
+  position:absolute; top:12px; right:12px;
+  display:flex; flex-direction:column; gap:2px;
+  z-index:6;
+}
+.ctrl-btn {
+  width:32px; height:32px;
+  border:1px solid var(--color-border); background:#fff;
+  cursor:pointer; font-size:16px; font-weight:700;
+  border-radius:2px; color:var(--color-text);
+}
+.ctrl-btn:hover { background:var(--color-tab-bg); }
 
 /* ========== POI 弹窗喇叭按钮 ========== */
 .poi-title-row {

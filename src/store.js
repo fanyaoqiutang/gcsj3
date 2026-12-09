@@ -58,7 +58,7 @@ export const useGlobalStore = defineStore('global', () => {
   const currentSchemeId = ref(null) // 当前高亮方案（用于地图图层/列表/预览同步）
 
   // ---------- 首页 Tab 切换（临时状态，刷新清空） ----------
-  const currentHomeTab = ref('layer') // 'layer' | 'poi' | 'route'
+  const currentHomeTab = ref('poi') // 'poi' | 'route' | 'multi' | 'layer'
 
   // ---------- 景点库：筛选分类 + 当前 hover（双向联动地图/卡片） ----------
   const poiFilterCategory = ref('all')   // 'all' | 'culture' | 'food' | 'nature' | 'halfday'
@@ -99,7 +99,7 @@ export const useGlobalStore = defineStore('global', () => {
   const clearCurrentScheme = () => { currentSchemeId.value = null }
 
   // ---------- Actions：首页 Tab ----------
-  const setCurrentHomeTab = tab => { if (['layer','poi','route'].includes(tab)) currentHomeTab.value = tab }
+  const setCurrentHomeTab = tab => { if (['poi','route','multi','layer'].includes(tab)) currentHomeTab.value = tab }
 
   // ---------- Actions：收藏 POI ----------
   const toggleFavPoi = id => {

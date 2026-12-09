@@ -13,7 +13,7 @@ export const mockTreasureRoutes = [
     totalDuration: '6 小时',
     totalMinutes: 360,
     spotCount: 4,
-    category: 'culture',
+    category: 'humanities',
     tips: ['📍 宽窄巷子建议错峰10:30后', '⏱️ 武侯祠讲解约40min，可蹭旅行团', '🚫 锦里20:00后人潮退散，氛围最佳'],
     pois: [
       { id: 'poi_001', name: '宽窄巷子', lon: 104.053307, lat: 30.663869, stayDuration: 90 },

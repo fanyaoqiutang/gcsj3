@@ -16,39 +16,14 @@
         @poi-click="onPoiClick"
       >
         <template #poi-popup>
-          <div v-if="currentPoi" class="poi-popup-bubble sticky-card">
-            <!-- 悬浮按钮 -->
-            <button class="popup-close" @click="closePopup">✕</button>
-            <button class="tts-btn" :class="{ speaking: ttsSpeaking }"
-              :title="ttsSpeaking ? '⏹️ 停止播报' : '🔊 朗读景点介绍'"
-              @click="toggleSpeakPoi">
-              {{ ttsSpeaking ? '⏹️' : '🔊' }}
-            </button>
-
-            <!-- 头部：缩略图 + 文字 -->
-            <div class="poi-header">
-              <img v-if="currentPoi.imageUrl" :src="currentPoi.imageUrl" class="poi-thumb" />
-              <div class="poi-header-text">
-                <h3 class="poi-name">{{ currentPoi.name }}</h3>
-                <div class="poi-meta">
-                  <span v-if="currentPoi.type" class="poi-tag">{{ currentPoi.type }}</span>
-                  <span v-if="currentPoi.openTime" class="poi-meta-item">🕐{{ currentPoi.openTime }}</span>
-                  <span v-if="currentPoi.ticketPrice" class="poi-meta-item">🎫{{ currentPoi.ticketPrice }}</span>
-                </div>
-              </div>
-            </div>
-
-            <p v-if="currentPoi.address" class="poi-addr">📍 {{ currentPoi.address }}</p>
-
-            <p
-              v-if="currentPoi.description"
-              class="poi-desc" :class="{ expanded: descExpanded }"
-              @click="descExpanded = !descExpanded">
-              {{ currentPoi.description }}
-              <span class="desc-toggle">{{ descExpanded ? '收起' : '展开' }}</span>
-            </p>
-
-            <!-- 🤖 AI 推荐助手（默认折叠） -->
+          <PoiPopupCard
+            :poi-data="currentPoi"
+            :visible="!!currentPoi"
+            mode="home"
+            @close="closePopup"
+            @join-plan="handleJoinPlan"
+          >
+            <!-- 🤖 AI 推荐助手（首页专属，通过 slot 传入） -->
             <div class="ai-recommend" :class="{ collapsed: aiCollapsed }">
               <div class="ai-header" @click="aiCollapsed = !aiCollapsed">
                 <span class="ai-title">🤖 AI 旅游助手</span>
@@ -102,17 +77,14 @@
                 </div>
               </div>
             </div>
-
-            <button class="btn-primary popup-join" @click="handleJoinPlan()">📍 加入规划</button>
-            <div class="popup-tail"></div>
-          </div>
+          </PoiPopupCard>
         </template>
       </MapContainer>
 
       <!-- ========== 悬浮控件层（全部 absolute 脱离文档流） ========== -->
 
       <!-- ① 左上 Tab 容器：图层工具 / 景点库 / 宝藏路线 -->
-      <div class="home-tab-panel sticky-card">
+      <div class="home-tab-panel sticky-card" :class="{ collapsed: sidebarCollapsed }">
         <!-- Tab 头部 -->
         <div class="home-tab-header">
           <button
@@ -151,24 +123,33 @@
 
         <!-- Tab2：景点库（PoiGallery 组件：筛选 + 网格卡片 + hover 联动） -->
         <div v-show="store.currentHomeTab === 'poi'" class="home-tab-body pg-body">
-          <PoiGallery @poi-click="onPoiClick" />
+          <PoiGallery :map-ref="mapRef" @poi-click="onPoiClick" />
         </div>
 
         <!-- Tab3：宝藏路线 -->
         <div v-show="store.currentHomeTab === 'route'" class="home-tab-body tr-body">
-          <TreasureRoutes />
+          <TreasureRoutes :map-ref="mapRef" />
         </div>
       </div>
 
-      <!-- ② 缩放/复位控件（右上） -->
+      <!-- 🆕 推拉折叠按钮（和 home-tab-panel 兄弟级，独立 absolute 定位） -->
+      <div class="sidebar-toggle" :class="{ collapsed: sidebarCollapsed }">
+        <button
+          @click="sidebarCollapsed = !sidebarCollapsed"
+          :title="sidebarCollapsed ? '展开面板' : '收起面板'"
+        >
+          <span class="toggle-arrow">{{ sidebarCollapsed ? '▶' : '◀' }}</span>
+        </button>
+      </div>
+
+      <!-- ② 复位控件（右上） -->
       <div class="map-controls">
-        <button class="ctrl-btn" title="🔄 刷新地图数据" @click="handleRefresh">⟳</button>
         <button class="ctrl-btn" title="🎯 复位到成都" @click="resetView">🎯</button>
       </div>
 
       <!-- ③ 欢迎便利贴（右上，在缩放控件左边） -->
       <div class="home-welcome sticky-card">
-        <h2>🗺️ 蓉城游踪</h2>
+        <h2>蓉城游踪</h2>
         <p class="welcome-sub">专为 Dijkstra / A* 算法对照实验设计的可视化平台。</p>
         <div class="welcome-btns">
           <router-link to="/point-plan" class="btn-primary">📍 单点规划</router-link>
@@ -185,6 +166,7 @@
 import { ref, watch, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import MapContainer from '@/components/MapContainer.vue'
+import PoiPopupCard from '@/components/PoiPopupCard.vue'
 import TreasureRoutes from '@/components/TreasureRoutes.vue'
 import PoiGallery from '@/components/PoiGallery.vue'
 import { useGlobalStore } from '@/store'
@@ -217,6 +199,10 @@ const mapRef = ref(null)
 
 const layers = ref({ walkRoad: true, metroLine: true, metroStation: true, scenicPoint: true, poi: true })
 const currentPoi = ref(null)
+
+// ========== 🆕 侧边栏折叠状态（localStorage 持久化） ==========
+const sidebarCollapsed = ref(localStorage.getItem('home.sidebar.collapsed') === '1')
+watch(sidebarCollapsed, (v) => localStorage.setItem('home.sidebar.collapsed', v ? '1' : '0'))
 
 const homeTabs = [
   { key: 'layer', label: '🗂️ 图层工具' },
@@ -401,6 +387,53 @@ function handleJoinPlan() {
   user-select:none;
   padding:0;
   display:flex; flex-direction:column; min-height:0;
+  transition: transform 0.3s cubic-bezier(0.4,0,0.2,1);
+}
+/* 🆕 收起：向左滑出视口（自身 100% + 左边距 12px + 2px 间隙） */
+.home-tab-panel.collapsed {
+  transform: translateX(calc(-100% - 14px));
+}
+
+/* 🆕 推拉按钮 —— 和 panel 兄弟级，独立 absolute 定位 */
+.sidebar-toggle {
+  position:absolute;
+  top:50%;
+  transform: translateY(-50%);
+  left: 226px;  /* 12px(panel left) + 210px(panel width) + 4px gap */
+  z-index:10;
+  transition: left 0.3s cubic-bezier(0.4,0,0.2,1);
+}
+.sidebar-toggle.collapsed {
+  left: 12px;  /* 收起后按钮贴回视口左边缘 */
+}
+.sidebar-toggle button {
+  width:30px; height:30px; border-radius:50%;
+  background:#fff;
+  border:1px solid var(--color-border);
+  cursor:pointer;
+  z-index:10;
+  display:flex; align-items:center; justify-content:center;
+  box-shadow:0 1px 4px rgba(0,0,0,0.12);
+  color:var(--color-primary); font-size:14px;
+  transition: all 0.2s;
+}
+.sidebar-toggle-btn:hover {
+  background:var(--color-tab-bg);
+  box-shadow:0 2px 6px rgba(0,0,0,0.18);
+}
+.sidebar-toggle-btn .tip {
+  position:absolute; left:-72px;
+  padding:3px 8px; font-size:11px;
+  background:#333; color:#fff;
+  border-radius:4px;
+  white-space:nowrap;
+  opacity:0; pointer-events:none;
+  transition:opacity 0.15s;
+}
+.sidebar-toggle-btn:hover .tip { opacity:0.85; }
+/* 收起时按钮位置翻转 */
+.home-tab-panel.collapsed .sidebar-toggle-btn {
+  right:-50px;  /* 收起后按钮完全露在外面 */
 }
 .home-tab-header {
   display:flex; border-bottom:1px solid var(--color-border); flex-shrink:0;

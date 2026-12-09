@@ -7,6 +7,7 @@ from back.algorithms.graph_builder import GraphBuilder
 from back.routes.route import route_bp
 from back.routes.poi import poi_bp
 from back.routes.recommend import recommend_bp
+from back.routes.llm import llm_bp
 
 logging.basicConfig(
     level=logging.INFO,
@@ -27,9 +28,10 @@ def create_app():
     app.graph_builder = builder
 
     # 注册蓝图
-    app.register_blueprint(route_bp, url_prefix='/api/route')
-    app.register_blueprint(poi_bp,       url_prefix='/api/poi')
-    app.register_blueprint(recommend_bp, url_prefix='/api/recommend')
+    app.register_blueprint(route_bp,      url_prefix='/api/route')
+    app.register_blueprint(poi_bp,        url_prefix='/api/poi')
+    app.register_blueprint(recommend_bp,  url_prefix='/api/recommend')
+    app.register_blueprint(llm_bp,        url_prefix='/api/llm')
 
     # 健康检查接口
     @app.route('/api/health')

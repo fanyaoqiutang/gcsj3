@@ -38,12 +38,14 @@ def _build_pairwise_distances(coords, graph_builder):
                 dist[i][j] = dist[j][i] = round(length_m, 1)
     return dist, nodes
 
-def nearest_neighbor(dist, start_idx=0):
+def nearest_neighbor(dist, start_idx=0, _perf=True):
     """
     从 start_idx 出发，每次走最近的未访问点。
     返回 (order_idx_list, total_distance_m)
     order 是开放路径 [start, ..., end]，不回到起点。
     """
+    import time as _t
+    _t0 = _t.perf_counter()
     n = len(dist)
     visited = [False] * n
     order = [start_idx]
@@ -69,14 +71,19 @@ def nearest_neighbor(dist, start_idx=0):
         total += best_d
         cur = best_next
 
+    _ms = (_t.perf_counter() - _t0) * 1000
+    if _perf:
+        print(f'[TSP-nearest]    游览顺序={order}, 总距离={round(total,1)}m, 内部耗时={_ms:.2f}ms')
     return order, round(total, 1)
 
-def farthest_insertion(dist, start_idx=0):
+def farthest_insertion(dist, start_idx=0, _perf=True):
     """
     最远插入：先找距 start 最远的点建初始骨架，
     逐个把未访问点插到 tour 中使路径增量最小的位置。
     返回 (order_idx_list, total_distance_m)
     """
+    import time as _t
+    _t0 = _t.perf_counter()
     n = len(dist)
     if n <= 2:
         # 距离起点最远的那个当终点
@@ -150,5 +157,77 @@ def farthest_insertion(dist, start_idx=0):
     total = sum(
         (dist[order[i]][order[i + 1]] or 0)
         for i in range(len(order) - 1)
+    )
+    _ms = (_t.perf_counter() - _t0) * 1000
+    if _perf:
+        print(f'[TSP-farthest]   游览顺序={order}, 总距离={round(total,1)}m, 内部耗时={_ms:.2f}ms')
+    return order, round(total, 1)
+
+
+def two_opt(order, dist, start_idx=0, max_iter=100, _perf=True):
+    """
+    2-opt 局部优化（开放路径 + 固定 start_idx 在首位）：
+      遍历 tour 中 1<=i<j<=n-1 的所有段，反转 order[i..j]，
+      若反转后总距离变小则接受。
+      若涉及的任意边距离为 None（路网不连通），则跳过该对。
+    返回 (order_idx_list, total_distance_m)
+    """
+    import time as _t
+    _t0 = _t.perf_counter()
+    order = list(order)
+    n = len(order)
+    if n <= 2:
+        return order, 0
+
+    improved = True
+    it = 0
+    while improved and it < max_iter:
+        improved = False
+        it += 1
+        # 起点 order[0] 固定不动，i 从 1 开始
+        for i in range(1, n - 1):
+            # j 最多到 n-1（开放路径最后一个点）
+            for j in range(i + 1, n):
+                if j - i == 1:
+                    continue
+                # 反转前的两条"跨边界"边：
+                #   左边界：order[i-1] → order[i]      （i 必须 > 0，已满足）
+                #   右边界：order[j] → order[j+1]      （j 必须 < n-1）
+                # 反转后的两条"跨边界"边：
+                #   新左：order[i-1] → order[j]
+                #   新右：order[i] → order[j+1]
+                if j < n - 1:
+                    # 普通情况：左右两条边都存在
+                    d_prev_i   = dist[order[i - 1]][order[i]]
+                    d_j_next   = dist[order[j]][order[j + 1]]
+                    d_prev_j   = dist[order[i - 1]][order[j]]
+                    d_i_next   = dist[order[i]][order[j + 1]]
+                    if None in (d_prev_i, d_j_next, d_prev_j, d_i_next):
+                        continue
+                    old_delta = d_prev_i + d_j_next
+                    new_delta = d_prev_j + d_i_next
+                else:
+                    # j == n-1：开放路径最后一段，右边界不存在
+                    # 反转只影响左边界这一条边
+                    d_prev_i   = dist[order[i - 1]][order[i]]
+                    d_prev_j   = dist[order[i - 1]][order[j]]
+                    if None in (d_prev_i, d_prev_j):
+                        continue
+                    old_delta = d_prev_i
+                    new_delta = d_prev_j
+
+                if new_delta < old_delta - 1e-6:
+                    order[i:j + 1] = order[i:j + 1][::-1]
+                    improved = True
+
+    # 旋转让 start_idx 在开头
+    if start_idx in order and order[0] != start_idx:
+        idx = order.index(start_idx)
+        order = order[idx:] + order[:idx]
+
+    # 算总距离（跳过 None 边）
+    total = sum(
+        (dist[order[k]][order[k + 1]] or 0)
+        for k in range(len(order) - 1)
     )
     return order, round(total, 1)
