@@ -1,7 +1,7 @@
 ﻿<!--
   【页面 1：首页 / 地图总览 · 严格对齐总体设计文档】
   图层（由底至上）：基础底图 → 成都地铁矢量线路 → POI 景点点位 → 动态路网仿真（红色封闭路段）
-  交互：POI 点击 → 便利贴弹窗（名称/简介/图片URL/人流指数/停留时长）+ 加入规划
+  交互：POI 点击 → 便利贴弹窗（名称/简介/图片URL/停留时长）+ 加入规划
   控件：缩放、复位、图层开关（地铁/POI/封闭仿真 独立开关）
 -->
 <template>
@@ -228,6 +228,7 @@ function closePopup() {
   aiReasons.value = []
   pickReasons.value = {}
   mapRef.value?.hidePopup?.()
+  mapRef.value?.clearPersistHighlight?.()
 }
 
 // ========== 🤖 AI 推荐助手 ==========
@@ -240,7 +241,14 @@ const aiError = ref('')
 const descExpanded = ref(false)
 const aiCollapsed = ref(true)
 const userHint = ref('')
-const chatHistory = ref(JSON.parse(localStorage.getItem('aiChat') || '[]'))
+const chatHistory = ref([])
+
+function loadChatForPoi(poiId) {
+  chatHistory.value = JSON.parse(localStorage.getItem('aiChat_' + poiId) || '[]')
+}
+function saveChatForPoi(poiId) {
+  localStorage.setItem('aiChat_' + poiId, JSON.stringify(chatHistory.value))
+}
 
 function switchMode(mode) {
   aiMode.value = mode
@@ -250,10 +258,10 @@ function switchMode(mode) {
 
 function sendHint() {
   const hint = userHint.value.trim()
-  if (!hint || aiLoading.value) return
+  if (!hint || aiLoading.value || !currentPoi.value) return
   chatHistory.value.push({ role: 'user', text: hint })
   userHint.value = ''
-  localStorage.setItem('aiChat', JSON.stringify(chatHistory.value))
+  saveChatForPoi(currentPoi.value.rawId || currentPoi.value.id)
   fetchRecommend(hint)
 }
 
@@ -285,7 +293,7 @@ async function fetchRecommend(hint = '') {
           ? data.reasons.join('；')
           : '为你找到以下推荐：'
         chatHistory.value.push({ role: 'ai', text: reply })
-        localStorage.setItem('aiChat', JSON.stringify(chatHistory.value))
+        saveChatForPoi(currentPoi.value.rawId || currentPoi.value.id)
       }
     } else {
       recommendList.value = Array.isArray(data) ? data : []
@@ -312,11 +320,15 @@ function switchToPoi(p) {
     lat: p.lat
   }
   if (p.lon && p.lat) mapRef.value?.showPopupAt?.(p.lon, p.lat)
-  fetchRecommend()
 }
 
 watch(currentPoi, (val) => {
-  if (val) fetchRecommend()
+  if (val) {
+    loadChatForPoi(val.rawId || val.id)
+    fetchRecommend()
+  } else {
+    chatHistory.value = []
+  }
 })
 
 // ========== 图层显隐控制（MapContainer 已 defineExpose setLayerVisible） ==========

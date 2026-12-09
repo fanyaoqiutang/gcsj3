@@ -82,7 +82,6 @@ function _fetchFlaskPois() {
         rawType:     r.type || '',
         address:     r.address || '',
         stayDuration: 60,
-        crowdIndex:  3,
         lon:         Number(r.lon),
         lat:         Number(r.lat),
         imageUrl:    r.image_url || null,
@@ -122,7 +121,6 @@ function _fetchWfsScenicPois() {
         const desc   = props['描述'] ?? props['description'] ?? ''
         const img    = props['图片'] ?? props['imageUrl'] ?? null
         const stay   = Number(props['停留时长'] ?? props['stay_minutes'] ?? 60)
-        const crowd  = Number(props['人流指数'] ?? 3)
 
         return {
           id:          `poi_gs_${f.id || idx}`,
@@ -131,7 +129,6 @@ function _fetchWfsScenicPois() {
           rawType:     type,
           address:     addr,
           stayDuration: stay,
-          crowdIndex:  Math.min(5, Math.max(1, crowd)),
           lon:         Number(lon),
           lat:         Number(lat),
           imageUrl:    img,

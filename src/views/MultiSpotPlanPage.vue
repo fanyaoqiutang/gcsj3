@@ -33,7 +33,6 @@
               :checked="store.multiPoiList.some(x => x.id === p.id)"
               @change="togglePoi(p)" />
             <span class="poi-name">{{ p.name }}</span>
-            <span class="poi-crowd">👥{{ p.crowdIndex }}</span>
           </label>
         </div>
 
@@ -381,7 +380,7 @@ const isPoiAdded = computed(() =>
   currentPoi.value ? store.multiPoiList.some(p => p.id === currentPoi.value.id) : false
 )
 function onPoiClick(poiData) { currentPoi.value = poiData; showPoiPopup.value = true }
-function closePopup() { currentPoi.value = null; showPoiPopup.value = false }
+function closePopup() { currentPoi.value = null; showPoiPopup.value = false; mapRef.value?.clearPersistHighlight?.() }
 function addPoiToList() {
   if (!currentPoi.value || isPoiAdded.value) return
   store.addMultiPoi({
@@ -695,7 +694,6 @@ async function handlePlan() {
           lon: p.lon,
           lat: p.lat,
           stayDuration: p.stay_min,
-          crowdIndex: p.flow_index,
         }))
       }
     } else {
@@ -806,7 +804,6 @@ async function regenerateManual() {
 .poi-check-item { display:flex; align-items:center; gap:6px; font-size:12px; padding:3px 0; cursor:pointer; }
 .poi-check-item input { accent-color: var(--color-primary); }
 .poi-check-item .poi-name { flex:1; color:#333; }
-.poi-check-item .poi-crowd { color:#888; font-size:11px; }
 .add-btn-row { margin-top:8px; }
 
 .mode-switch { display:flex; gap:6px; }

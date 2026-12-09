@@ -119,8 +119,6 @@ function adaptDurationRecommend(data) {
         lon:       p.lon,
         lat:       p.lat,
         stayMinutes: p.stay_min,
-        flowIndex:  p.flow_index,
-        density:    p.density,
       }))
       return {
         schemeId:         s.schemeId || `duration-${idx + 1}`,

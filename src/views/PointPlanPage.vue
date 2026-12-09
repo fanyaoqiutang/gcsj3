@@ -23,7 +23,7 @@
               @blur="onBlurField"
               @keydown.enter="onEnterSearch('start')"
             />
-            <div v-if="kwStart && kwStart.trim().length >= 1 && matchedPois('start').length" class="ep-dropdown">
+            <div v-if="activeField==='start' && kwStart && kwStart.trim().length >= 1 && matchedPois('start').length" class="ep-dropdown">
               <div
                 v-for="p in matchedPois('start').slice(0,6)"
                 :key="p.id"
@@ -31,10 +31,11 @@
                 @mousedown.prevent="applyPoi('start', p)"
               >
                 <span class="ep-d-name">{{ p.name }}</span>
-                <span class="ep-d-sub">{{ p.category }} · 👥{{ p.crowdIndex }}</span>
+                <span class="ep-d-sub">{{ p.category }}</span>
               </div>
             </div>
           </div>
+
           <div class="ep-coord-hint">{{ store.selectedStart ? format(store.selectedStart) : '未设置' }}</div>
         </div>
 
@@ -53,7 +54,7 @@
               @blur="onBlurField"
               @keydown.enter="onEnterSearch('end')"
             />
-            <div v-if="kwEnd && kwEnd.trim().length >= 1 && matchedPois('end').length" class="ep-dropdown">
+            <div v-if="activeField==='end' && kwEnd && kwEnd.trim().length >= 1 && matchedPois('end').length" class="ep-dropdown">
               <div
                 v-for="p in matchedPois('end').slice(0,6)"
                 :key="p.id"
@@ -61,7 +62,7 @@
                 @mousedown.prevent="applyPoi('end', p)"
               >
                 <span class="ep-d-name">{{ p.name }}</span>
-                <span class="ep-d-sub">{{ p.category }} · 👥{{ p.crowdIndex }}</span>
+                <span class="ep-d-sub">{{ p.category }}</span>
               </div>
             </div>
           </div>
@@ -393,7 +394,7 @@ function onPoiClick(poiData) {
   currentPoi.value = poiData
   showPoiPopup.value = true
 }
-function closePopup() { currentPoi.value = null; showPoiPopup.value = false }
+function closePopup() { currentPoi.value = null; showPoiPopup.value = false; mapRef.value?.clearPersistHighlight?.() }
 
 // ========== TTS 播报 ==========
 const ttsSpeaking = ref(false)

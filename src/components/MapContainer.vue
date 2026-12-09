@@ -57,6 +57,8 @@ let favMarkerLayer = null  // 🌟 收藏 POI 金色光晕层
 
 let routeHighlightLayer = null // 📍 分段路线高亮（RouteSummary 点击节点联动）
 
+let _persistHighlightId = null // 🔴 点击弹窗持久高亮：保持到关闭弹窗才清除
+
 const startPoint = ref(null)
 const endPoint = ref(null)
 let activeRouteIdRef = null
@@ -261,16 +263,15 @@ function registerPoiHoverThrottle(poiLayer) {
       mapInstance.getTargetElement().style.cursor = id ? 'pointer' : ''
       if (id !== _lastHoverPoiId) {
         _lastHoverPoiId = id
-        // ✅ 内部直接控制高亮：命中 → 暗红临时圆点突出；移开 → 立即销毁
         if (id) highlightPoiMarker(id)
-        else resetPoiMarkers()
+        else _softResetPoiMarkers()
         emit('poi-hover', id)
       }
     }, 80)
   })
   // ✅ pointerleave：鼠标移出地图区域时，强制清高亮（防止边界残留）
   mapInstance.getTargetElement().addEventListener('pointerleave', () => {
-    if (_lastHoverPoiId) { _lastHoverPoiId = null; resetPoiMarkers() }
+    if (_lastHoverPoiId) { _lastHoverPoiId = null; _softResetPoiMarkers() }
     mapInstance.getTargetElement().style.cursor = ''
   })
 }
@@ -297,14 +298,18 @@ function registerMapClickHandlers(poiLayer) {
         const poiData = hitPoi.get('poiData')
         if (poiData) {
           showPopupAt(poiData.lon, poiData.lat)
+          setPersistHighlight(hitPoi.getId())
           emit('poi-click', poiData)
         }
         return
       }
+      clearPersistHighlight()
       hidePopup()
       queryWfsAtPoint(coordWgs).then(feat => {
         if (feat) {
           showPopupAt(feat.lon, feat.lat)
+          const wfsId = `wfs_${feat.id}`
+          setPersistHighlight(wfsId)
           emit('poi-click', feat)
         }
       })
@@ -352,7 +357,6 @@ async function queryWfsAtPoint(coordWgs) {
       lat,
       layer: layerName,
       description: props.description || props['描述'] || '',
-      crowdIndex: props.crowdIndex || props['人流'] || null,
       stayDuration: props.stayMinutes || props['停留'] || null,
       imageUrl: props.imageUrl || props['图片'] || null
     }
@@ -636,44 +640,82 @@ function _addInteractionFeature(coordMerc, style, poiId) {
   poiInteractionLayer.getSource().addFeature(f)
 }
 
-/** 卡片 hover → 地图：指定 POI 放大高亮，其余淡化（全部画在顶层 poiInteractionLayer） */
-/** ✅ 只高亮命中的那个 POI —— 其他完全不动（GeoServer SLD 原样呈现） */
-function highlightPoiMarker(id) {
-  if (!id || !poiInteractionLayer) return
-  poiInteractionLayer.getSource().clear()
-  const target = _getAllPoiFeatures().find(f => f.getId() === id)
-  if (!target) return
-  const coord = target.getGeometry().getCoordinates()
-  // 暗红大圆 + 白边（比 GeoServer SLD 点位略大，视觉突出但不突兀）
-  const highlightFeat = new Feature({ geometry: new Point(coord) })
-  highlightFeat.setId('__hover_' + id)
-  highlightFeat.setStyle([
+/** 🔴 精准清除：只删 featureId 以指定前缀开头的，不动其他 */
+function _clearFeaturesByPrefix(prefix) {
+  if (!poiInteractionLayer) return
+  const src = poiInteractionLayer.getSource()
+  const toRemove = []
+  src.forEachFeature(f => {
+    const fid = f.getId()
+    if (typeof fid === 'string' && fid.startsWith(prefix)) toRemove.push(f)
+  })
+  toRemove.forEach(f => src.removeFeature(f))
+}
+
+/** ✅ 软重置：只清 hover 临时高亮（__hover_），保留持久高亮（__persist_）和金色光晕（__halo_） */
+function _softResetPoiMarkers() {
+  _clearFeaturesByPrefix('__hover_')
+}
+
+/** ✅ 硬重置：彻底清空交互层（页面卸载/模式切换用） */
+function resetPoiMarkers() {
+  poiInteractionLayer?.getSource().clear()
+}
+
+/** 🔴 画一个暗红圈的样式（hover 和 persist 共用） */
+function _redCircleFeature(coord, fid) {
+  const feat = new Feature({ geometry: new Point(coord) })
+  feat.setId(fid)
+  feat.setStyle([
     new Style({ image: new Circle({ radius: 16, fill: new Fill({ color: 'rgba(200,66,56,0.25)' }), stroke: new Stroke({ color: '#c84238', width: 2 }) }), zIndex: 10 }),
     new Style({ image: new Circle({ radius: 9, fill: new Fill({ color: '#c84238' }), stroke: new Stroke({ color: '#fff', width: 2 }) }), zIndex: 11 })
   ])
-  poiInteractionLayer.getSource().addFeature(highlightFeat)
+  return feat
 }
-/** 只给选中的叠加金色光晕突出，其余 POI 完全不动（GeoServer SLD 原样呈现） */
+
+/** ✅ 设置持久高亮（点击 POI 弹窗时）—— 只替换 __persist_ 前缀的 */
+function setPersistHighlight(id) {
+  _persistHighlightId = id
+  _clearFeaturesByPrefix('__persist_')
+  if (!id || !poiInteractionLayer) return
+  const target = _getAllPoiFeatures().find(f => f.getId() === id)
+  if (!target) return
+  const coord = target.getGeometry().getCoordinates()
+  poiInteractionLayer.getSource().addFeature(_redCircleFeature(coord, '__persist_' + id))
+}
+
+/** ✅ 清除持久高亮（关闭弹窗时）—— 只删 __persist_ 前缀的 */
+function clearPersistHighlight() {
+  _persistHighlightId = null
+  _clearFeaturesByPrefix('__persist_')
+}
+
+/** 🔴 hover 高亮 —— 只替换 __hover_ 前缀的，不动 __persist_ 也不动 __halo_ */
+function highlightPoiMarker(id) {
+  _clearFeaturesByPrefix('__hover_')
+  if (!id || !poiInteractionLayer) return
+  const target = _getAllPoiFeatures().find(f => f.getId() === id)
+  if (!target) return
+  const coord = target.getGeometry().getCoordinates()
+  poiInteractionLayer.getSource().addFeature(_redCircleFeature(coord, '__hover_' + id))
+}
+/** 只给选中的叠加金色光晕 —— 只替换 __halo_ 前缀的，保留暗红 __hover_ 高亮 */
 function dimOtherPoiMarkers(ids) {
   if (!poiInteractionLayer) return
-  poiInteractionLayer.getSource().clear()
+  _clearFeaturesByPrefix('__halo_')
   if (!ids || ids.length === 0) return
   const set = new Set(ids)
   _getAllPoiFeatures().forEach(f => {
-    if (!set.has(f.getId())) return   // 未选中：跳过，让 GeoServer SLD 原样显示
+    if (!set.has(f.getId())) return
     const coord = f.getGeometry().getCoordinates()
-    // 双层金色光晕：外圈虚线扩散 + 内圈实心白边（与 renderFavMarkers 风格统一）
     const haloFeature = new Feature({ geometry: new Point(coord) })
+    haloFeature.setId('__halo_' + f.getId())
     haloFeature.setStyle([
       new Style({ image: new Circle({ radius: 20, fill: new Fill({ color: 'rgba(241,196,15,0.25)' }), stroke: new Stroke({ color: '#f1c40f', width: 2, lineDash: [4, 3] }) }), zIndex: 5 }),
       new Style({ image: new Circle({ radius: 14, fill: new Fill({ color: 'transparent' }), stroke: new Stroke({ color: '#f1c40f', width: 3 }) }), zIndex: 6 })
     ])
     poiInteractionLayer.getSource().addFeature(haloFeature)
   })
-}
-/** 还原所有 POI：清除顶层交互反馈，让 GeoServer SLD 完整呈现 */
-function resetPoiMarkers() {
-  poiInteractionLayer?.getSource().clear()
 }
 /** 收藏 POI 金色光晕标记（叠加在 fav-marker 层） */
 function renderFavMarkers(favIds) {
@@ -811,11 +853,10 @@ function clearRoamMarker() {
   _roamTrailLayer?.getSource()?.clear()
 }
 function setClickMode(mode) {
-  // 🔒 仅两种合法模式：click-poi（点 POI 弹窗）/ pick-endpoint（拾取起终点）
-  // 彻底移除 pick-multi —— 引用未声明变量导致崩溃
   if (['pick-endpoint', 'click-poi'].includes(mode)) {
     currentClickMode.value = mode
   }
+  if (mode !== 'click-poi') clearPersistHighlight()
 }
 function flyToPoi(lon, lat, targetZoom = 15) {
   if (!mapInstance) return
@@ -907,6 +948,8 @@ defineExpose({
   // POI 交互反馈层（PoiGallery / TripTimeline / RouteSummary 依赖）
   flyToPoi, highlightPoiMarker, resetPoiMarkers,
   dimOtherPoiMarkers, renderFavMarkers,
+  // 🔴 持久高亮（点击弹窗保持到关闭才清除）
+  setPersistHighlight, clearPersistHighlight,
   // 漫游 marker（TripTimeline 路线漫游控件驱动）
   createRoamMarker, updateRoamMarker, clearRoamMarker,
   // 🆕 多景点规划 waypoint marker

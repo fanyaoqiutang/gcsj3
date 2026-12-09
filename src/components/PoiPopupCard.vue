@@ -22,7 +22,6 @@
           <span v-if="poiData.type" class="poi-tag">{{ poiData.type }}</span>
           <span v-if="poiData.openTime" class="poi-meta-item">🕐{{ poiData.openTime }}</span>
           <span v-if="poiData.ticketPrice" class="poi-meta-item">🎫{{ poiData.ticketPrice }}</span>
-          <span v-if="poiData.crowdIndex != null" class="poi-meta-item">👥 人流{{ poiData.crowdIndex }}/5</span>
         </div>
       </div>
     </div>

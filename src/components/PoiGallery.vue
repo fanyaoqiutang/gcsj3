@@ -21,7 +21,7 @@
         :key="g.key"
         class="pg-filter-btn"
         :class="{ active: store.poiFilterCategory === g.key }"
-        @click="store.setPoiFilter(g.key)"
+        @click="store.poiFilterCategory === g.key ? store.setPoiFilter('all') : store.setPoiFilter(g.key)"
       >
         {{ g.label }}
         <span class="pg-count-badge">{{ groupCount(g.key) }}</span>
@@ -320,17 +320,18 @@ onUnmounted(() => {
 <style scoped>
 .poi-gallery { display:flex; flex-direction:column; height:100%; }
 
-/* 顶部筛选标签 */
+/* 顶部筛选标签 —— 两列并排 */
 .pg-filter {
-  display:flex; flex-wrap:wrap; gap:4px;
+  display:grid; grid-template-columns:repeat(2, 1fr); gap:6px;
   margin-bottom:10px; padding-bottom:8px;
   border-bottom:1px dashed var(--color-border);
 }
 .pg-filter-btn {
-  padding:3px 8px 3px 8px; border:1px solid var(--color-border);
+  padding:5px 6px; border:1px solid var(--color-border);
   background:transparent; font-size:11px; color:#666;
-  cursor:pointer; border-radius:2px; transition:all 0.15s;
-  display:inline-flex; align-items:center; gap:3px;
+  cursor:pointer; border-radius:4px; transition:all 0.15s;
+  display:inline-flex; align-items:center; justify-content:center; gap:3px;
+  width:100%;
 }
 .pg-filter-btn:hover { color:var(--color-primary); border-color:var(--color-primary); }
 .pg-filter-btn.active {
