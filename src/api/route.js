@@ -1,13 +1,4 @@
-﻿// =======================================================
-// 銆愯矾绾胯鍒?API 路 涓ユ牸瀵归綈鍚庣鎺ュ彛濂戠害銆?
-// 鍚庣杩斿洖缁撴瀯锛歿 schemeList: [{ 鏂规A }, { 鏂规B }, ...] }
-// 姣忎釜鏂规鍖呭惈涓ゅ瀛楁闆嗗悎锛?
-//   鈶?鏅€氫笟鍔″瓧娈?鈥斺€?鎵€鏈夐〉闈㈠彲瑙侊紙schemeId/schemeName/totalDistance/totalTravelTime/transferCount/spotList/routeGeoJson锛?
-//   鈶?绠楁硶鎬ц兘瀛楁 鈥斺€?浠?DevPerformancePage 娓叉煋锛坅lgorithmName/backendCalcMs/expandNodeCount锛?
-//
-// 馃敶 鑱旇皟鏃朵粎闇€鎶?USE_MOCK 鍒嗘敮鏇挎崲涓?http.post锛屼笟鍔￠€昏緫闆舵敼鍔?
-// =======================================================
-
+﻿
 import { USE_MOCK, http } from './index'
 import { buildMockSchemeList, buildMockMultiPoiSchemeList } from '@/data/mockSchemeList'
 
@@ -16,6 +7,16 @@ const fmtDistance = (m) => {
   if (m == null) return '—'
   if (m < 1000) return `${Math.round(m)}m`
   return `${(m / 1000).toFixed(1)}km`
+}
+
+/** 🆕 时长格式化：≤60min → X分钟；>60min → X小时Y分钟 */
+const fmtDuration = (min) => {
+  if (min == null) return '—'
+  const total = Number(min)
+  if (total < 60) return `${Math.round(total)}分钟`
+  const h = Math.floor(total / 60)
+  const m = Math.round(total % 60)
+  return m > 0 ? `${h}小时${m}分钟` : `${h}小时`
 }
 
 // ============ 适配器函数（后端返回 → 前端 schemeList 格式） ============
@@ -35,7 +36,7 @@ function adaptPlanResponse(data, startMeta, endMeta) {
         isBlocked:      !!s.isBlocked,
         totalDistance:  fmtDistance(distanceM),
         totalDistanceM: distanceM,
-        totalTravelTime: `${durationMin}分钟`,
+        totalTravelTime:  fmtDuration(durationMin),
         totalDurationMin: durationMin,
         transferCount:  s.transitCount ?? props.transitCount ?? 0,
         spotList: [
@@ -61,8 +62,10 @@ function adaptPlanResponse(data, startMeta, endMeta) {
 
 /** 后端 /api/route/multi-poi → 前端 { schemeList } 并做字段归一化 */
 function adaptMultiPoiResponse(data, poiFullList = []) {
-  if (!data?.schemeList) return { schemeList: [] }
+  if (!data?.schemeList) return { schemeList: [], blockedComparison: null }
   return {
+    // 🆕 保留后端的封闭对比信息：{ isAffected, blockedSegmentId }
+    blockedComparison: data.blockedComparison || null,
     schemeList: data.schemeList.map((s, idx) => {
       const coords = s.geojson?.features?.[0]?.geometry?.coordinates || []
       const order = s.visit_order || []
@@ -82,15 +85,23 @@ function adaptMultiPoiResponse(data, poiFullList = []) {
         : []
       const distanceM = s.total_distance_m ?? 0
       const durationMin = s.total_time_min ?? 0
+      const totalStayMin = spotList.reduce((sum, sp) => sum + (sp.stayMinutes || 0), 0)
+      const totalMinWithStay = durationMin + totalStayMin
       const routeMode = s.routeMode || 'walk'
       return {
         schemeId:         s.schemeId || `scheme-${idx + 1}`,
         schemeName:       s.schemeName || `方案${idx + 1}`,
+        isBlocked:        !!s.isBlocked,
         routeMode,
         totalDistance:    fmtDistance(distanceM),
         totalDistanceM:   distanceM,
-        totalTravelTime:  `${durationMin}分钟`,
+        totalTravelTime:  fmtDuration(durationMin),
         totalDurationMin: durationMin,
+        // 🆕 含停留的总时长（后端不算停留，前端 spotList 累加）
+        totalStayMin,                        // 数字：所有景点停留之和
+        totalMinWithStay,                    // 数字：移动 + 停留
+        totalTravelTimeWithStay: fmtDuration(totalMinWithStay), // 格式化好
+        hasStay:    totalStayMin > 0,
         transferCount:    s.transitCount ?? 0,
         spotList,
         routeGeoJson:     s.geojson,
@@ -120,13 +131,21 @@ function adaptDurationRecommend(data) {
         lat:       p.lat,
         stayMinutes: p.stay_min,
       }))
+      const durationMin = s.total_time_min ?? 0
+      const totalStayMin = spotList.reduce((sum, sp) => sum + (sp.stayMinutes || 0), 0)
+      const totalMinWithStay = durationMin + totalStayMin
       return {
         schemeId:         s.schemeId || `duration-${idx + 1}`,
         schemeName:       s.schemeName || `时长推荐方案${idx + 1}`,
         totalDistance:    fmtDistance(s.total_distance_m ?? 0),
         totalDistanceM:   s.total_distance_m ?? 0,
-        totalTravelTime:  `${s.total_time_min ?? 0}分钟`,
-        totalDurationMin: s.total_time_min ?? 0,
+        totalTravelTime:  fmtDuration(durationMin),
+        totalDurationMin: durationMin,
+        // 🆕 含停留
+        totalStayMin,
+        totalMinWithStay,
+        totalTravelTimeWithStay: fmtDuration(totalMinWithStay),
+        hasStay:    totalStayMin > 0,
         transferCount:    s.transitCount ?? 0,
         spotList,
         routeGeoJson:     s.geojson,

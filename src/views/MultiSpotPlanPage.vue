@@ -1,4 +1,4 @@
-﻿<!--
+﻿<!-
   【页面 3：多景点游览规划 · 严格对齐总体设计文档】
   非多日/Day分组业务，是 TSP 多点串联游览
   左侧：批量添加 POI / TSP自动/手动排序 / 游览时长约束 / 出行模式 / 封闭道路
@@ -101,9 +101,41 @@
         </select>
       </div>
 
-      <button class="btn-primary plan-btn" :disabled="(store.multiPoiList.length < 2 && !enableDuration) || loading || (enableDuration && (!timeLimit || timeLimit < 30))" @click="handlePlan">
-        {{ loading ? '规划中...' : (enableDuration ? `⏱️ ${timeLimit}分钟时长推荐` : `🎯 规划路线（${store.multiPoiList.length}个景点）`) }}
+      <!-- 🆕 时长提示条（集中在规划按钮上方） -->
+      <div v-if="enableDuration && durationWarn" class="duration-notice" :class="durationWarn.type">
+        <!-- 手动模式超限：黄色提示 + 自动精简按钮 -->
+        <template v-if="durationWarn.type === 'manual-overtime'">
+          <div class="dn-row">
+            <span class="dn-icon">⚠️</span>
+            <span class="dn-text">预估总时长 <strong>{{ durationWarn.estimatedMin }}分钟</strong>，超过限制 <strong>{{ durationWarn.limitMin }}分钟</strong>，行程紧凑建议精简景点</span>
+          </div>
+          <button class="btn-prune" :disabled="loading" @click="handleAutoPrune">
+            {{ loading ? '精简中...' : '🔧 自动精简景点（价值密度优先）' }}
+          </button>
+        </template>
+        <!-- tsp 模式自动剔除：蓝色提示保留了多少 -->
+        <template v-else-if="durationWarn.type === 'tsp-pruned'">
+          <div class="dn-row">
+            <span class="dn-icon">🔧</span>
+            <span class="dn-text">为满足 {{ durationWarn.limitMin }}分钟 约束，系统已自动保留 <strong>{{ durationWarn.keptCount }}/{{ durationWarn.originalCount }}个景点</strong>（预估 {{ durationWarn.estimatedMin }}分钟）</span>
+          </div>
+        </template>
+      </div>
+      <!-- 🆕 失败提示（区分业务提示和服务报错） -->
+      <div v-if="failedMessage" class="duration-notice failed">
+        <div class="dn-row">
+          <span class="dn-icon">🚫</span>
+          <span class="dn-text">{{ failedMessage }}</span>
+        </div>
+      </div>
+
+      <button class="btn-primary plan-btn" :disabled="(store.multiPoiList.length < 2) || loading || (enableDuration && (!timeLimit || timeLimit < 30))" @click="handlePlan">
+        {{ loading ? '规划中...' : (store.multiPoiList.length < 2 ? '⚠️ 至少需要 2 个景点' : (enableDuration ? `⏱️ ${timeLimit}分钟时长推荐（${store.multiPoiList.length}个）` : `🎯 规划路线（${store.multiPoiList.length}个景点）`)) }}
       </button>
+      <!-- 🆕 只剩 1 个景点时的醒目提示 -->
+      <div v-if="store.multiPoiList.length === 1 && !enableDuration" class="duration-notice warn" style="margin-top:8px;">
+        <span class="dn-text">⚠️ 规划路线至少需要 <strong>2 个景点</strong>，请再选一个吧</span>
+      </div>
     </aside>
 
     <!-- ========== 中间地图 ========== -->
@@ -145,6 +177,19 @@
         <div v-if="!schemeList.length" class="empty-card sticky-card">
           💡 勾选 2+ 景点后规划
         </div>
+        <!-- 🆕 封闭路段影响提示条 -->
+        <div v-if="blockedSel && blockedComparison" 
+             class="blocked-notice sticky-card" 
+             :class="blockedComparison.isAffected ? 'affected' : 'unaffected'">
+          <template v-if="!blockedComparison.isAffected">
+            <span class="bn-icon">✅</span>
+            <span class="bn-text">所选封闭路段<strong>不在当前规划路径</strong>上，路线不受影响，已正常规划</span>
+          </template>
+          <template v-else>
+            <span class="bn-icon">🚧</span>
+            <span class="bn-text">封闭路段影响当前路径，以下提供<strong>原始路线</strong>与<strong>绕行路线</strong>对比</span>
+          </template>
+        </div>
         <div v-for="s in schemeList" :key="s.schemeId"
           class="scheme-card sticky-card"
           :class="{ active: store.currentSchemeId===s.schemeId }"
@@ -172,6 +217,7 @@
             <span>📍 {{ s.totalDistance }}</span>
             <span>⏱️ {{ s.totalTravelTime }}</span>
             <span v-if="s.transferCount">🔄 换乘{{ s.transferCount }}次</span>
+            <span v-if="s.hasStay" class="metric-with-stay">📌 含停留 {{ s.totalTravelTimeWithStay }}</span>
           </div>
           <div v-if="s.isSnapAdjusted" class="snap-warning">
             ⚠️ 部分景点偏离路网数据，接入段为直线估算
@@ -268,6 +314,7 @@
             <div class="journal-meta">
               📏 {{ activeVariant(group).totalDistance }} · ⏱️ {{ activeVariant(group).totalTravelTime }}
               <span v-if="activeVariant(group)?.transferCount > 0"> · 🔄 换乘{{ activeVariant(group)?.transferCount }}次</span>
+              <span v-if="activeVariant(group)?.hasStay" class="journal-meta-sub"> · 📌 含停留 {{ activeVariant(group).totalTravelTimeWithStay }}</span>
             </div>
 
             <!-- 🆕 地铁绕行备注（地铁耗时比步行长 20%+ 时提示） -->
@@ -330,30 +377,71 @@
 </template>
 
 <script setup>
-import { ref, watch, computed, onMounted, onUnmounted } from 'vue'
+import { ref, watch, computed, onMounted, onUnmounted, onActivated } from 'vue'
 import draggable from 'vuedraggable'
 import MapContainer from '@/components/MapContainer.vue'
 import PoiPopupCard from '@/components/PoiPopupCard.vue'
 import TripTimeline from '@/components/TripTimeline.vue'
 import { useGlobalStore } from '@/store'
 import { routeApi } from '@/api/route'
-import { fetchScenicPois } from '@/api/scenicPois'
 import { speak, stopSpeak } from '@/utils/speech'
+import { searchPois } from '@/utils/intentParser'
 
 const store = useGlobalStore()
 const mapRef = ref(null)
-const availablePois = ref([])
-const poiListLoading = ref(false)
+// ✅ 不再单独拉 POI —— App.vue 启动时 _initNlu() 已 fetchScenicPois → store.globalPois + initIntentParser
+// searchPois 内部用 intentParser._poiList（同一数据源）
 
-// 🔴 onMounted：设 click-poi 模式 + 拉景点列表
+// 🔴 消费语音触发标记 + 监听全局事件（keep-alive 每次进页都执行）
+function _consumeVoiceAndMaybePlan() {
+  const autoPlan = store.consumeVoiceAutoPlan?.()
+  const ordered  = store.consumeVoiceOrdered?.()
+  if (ordered) {
+    sortMode.value = 'manual'
+    console.log('[MultiSpot] 📋 语音指定按顺序（preservedOrder=true）')
+  }
+
+  // ⭐ 关键：路由跳转后 watch 可能还没触发（时序问题），这里手动高亮 + fit 确保视觉对齐
+  if (store.multiPoiList.length > 0) {
+    const pois = store.multiPoiList  // 完整对象（带 id+name），双保险匹配
+    const coords = pois.map(p => ({ lon: p.lon, lat: p.lat, name: p.name }))
+    console.log('[MultiSpot] 🎨 手动触发高亮 + fit, pois=', pois.map(p => p.name))
+    setTimeout(() => {
+      mapRef.value?.dimOtherPoiMarkers?.(pois)
+      if (coords.length >= 2) mapRef.value?.fitToPoiList?.(coords)
+    }, 300)
+  }
+
+  if (autoPlan === 'multi' && store.multiPoiList.length >= 2) {
+    console.log('[MultiSpot] 🚀 语音触发自动规划 handlePlan()')
+    setTimeout(() => handlePlan(), 1200)  // 等高亮+fit 先渲染完
+  }
+}
+
+// 🔴 onMounted：设 click-poi 模式
 onMounted(async () => {
   mapRef.value?.setClickMode?.('click-poi')
-  poiListLoading.value = true
-  availablePois.value = await fetchScenicPois()
-  poiListLoading.value = false
+  // ✅ 不再自己拉 POI —— store.globalPois 已同步
+  _consumeVoiceAndMaybePlan()
 })
-// 🔴 页面卸载：清理 POI 高亮淡化状态，防止残留
-onUnmounted(() => mapRef.value?.resetPoiMarkers?.())
+
+// 🔴 keep-alive 缓存时每次进页都执行（App.vue 已在 multi-spot-plan 页时用事件）
+onActivated(() => _consumeVoiceAndMaybePlan())
+
+// 🔴 全局事件：App.vue 已在 multi-spot-plan 页时 dispatch
+window.addEventListener('intent:auto-plan-multi', _consumeVoiceAndMaybePlan)
+
+// 🆕 语音「清除路线」→ 和页面 🗑️ 清空按钮完全一致：景点列表 + 方案 + 路线 + marker 全清
+function _onClearRoute() {
+  doClearAll()  // 直接复用！行为 100% 一致
+}
+window.addEventListener('intent:clear-route', _onClearRoute)
+
+onUnmounted(() => {
+  window.removeEventListener('intent:auto-plan-multi', _consumeVoiceAndMaybePlan)
+  window.removeEventListener('intent:clear-route', _onClearRoute)
+  mapRef.value?.resetPoiMarkers?.()
+})
 
 const sortMode = ref('tsp')
 const travelMode = ref('walk')
@@ -362,16 +450,21 @@ const enableDuration = ref(false)
 const blockedSel = ref('')
 const loading = ref(false)
 const schemeList = ref([])
+const blockedComparison = ref(null)  // 🆕 保存后端封闭对比：{ isAffected, blockedSegmentId }
+const durationWarn = ref(null)      // 🆕 时长超限提示：{ type: 'manual-overtime'|'all-failed', estimatedMin, limitMin, removedIds }
+const failedMessage = ref('')       // 🆕 服务端返回的业务失败提示（与网络错误区分）
 
 // ========== 勾选联动地图 POI 高亮/淡化 ==========
-// 选中景点 → 突出显示 + 其余淡化；清空 → 全部还原
-watch(() => store.multiPoiList.map(p => p.id), ids => {
-  if (!ids || ids.length === 0) {
-    mapRef.value?.resetPoiMarkers?.()
-  } else {
-    mapRef.value?.dimOtherPoiMarkers?.(ids)
-  }
-}, { deep: true })
+// 选中景点 → 突出显示 + 其余淡化；清空 → 全部还原（视角不自动跳转）
+watch(() => store.multiPoiList.map(p => p.id), () => {
+  schemeList.value = []
+  blockedComparison.value = null
+  durationWarn.value = null
+  // 每次勾选变化 → 同步地图高亮（dimOtherPoiMarkers 内部已处理空数组 = 清除）
+  setTimeout(() => {
+    mapRef.value?.dimOtherPoiMarkers?.(store.multiPoiList)
+  }, 0)
+}, { deep: true, immediate: true })
 
 // ========== POI 悬浮卡片 ==========
 const showPoiPopup = ref(false)
@@ -406,38 +499,13 @@ function toggleSpeakPoi() {
   if (r.ok) ttsSpeaking.value = true
 }
 
-// 🔍 POI 搜索
+// 🔍 POI 搜索 —— 统一调 intentParser.searchPois() 复用同一套模糊匹配
 const poiKeyword = ref('')
 const filteredPois = computed(() => {
   const rawKw = poiKeyword.value.trim()
-  if (!rawKw) return availablePois.value
-  // 🆕 关键词清洗
-  let kw = rawKw.replace(/[\s\/\\\(\)（）\[\]【】,，。.、;:：；!?！？]/g, '')
-  const suffixes = ['博物馆', '景区', '风景区', '公园', '广场', '古镇', '遗址', '纪念馆', '艺术馆', '乐园', '花园', '山庄', '度假', '中心', '基地', '街区', '驿站', '故居']
-  if (kw.length > 6) {
-    for (const suf of suffixes) {
-      if (kw.endsWith(suf) && kw.length > suf.length + 2) { kw = kw.slice(0, -suf.length); break }
-    }
-  }
-  if (!kw) return availablePois.value
-  const kwLower = kw.toLowerCase()
-
-  // 🆕 打分排序
-  const scored = []
-  for (const p of availablePois.value) {
-    let score = 0
-    const nameL = (p.name || '').toLowerCase()
-    const descL = (p.description || '').toLowerCase()
-    const typeL = (p.type || '').toLowerCase()
-    if (nameL === kwLower)        score += 100
-    if (nameL.startsWith(kwLower)) score += 60
-    if (nameL.includes(kwLower))   score += 30
-    if (typeL.includes(kwLower))   score += 20
-    if (descL.includes(kwLower))   score += 10
-    if (score > 0) scored.push({ p, score })
-  }
-  scored.sort((a, b) => b.score - a.score)
-  return scored.slice(0, 20).map(s => s.p)
+  if (!rawKw) return store.globalPois  // ✅ 空关键词显示全部 —— 用 store 共享数据
+  // searchPois 内部处理：别名映射 → 只过滤符号 → 打分排序 → Top20
+  return searchPois(rawKw, 20).map(r => r.poi)
 })
 
 // =========================================================
@@ -604,12 +672,6 @@ watch(schemeList, list => {
       lat: s.lat
     })) || store.multiPoiList.map((p, i) => ({ name: p.name || `点${i+1}`, lon: p.lon, lat: p.lat }))
     mapRef.value?.renderPlanPoiMarkers?.(orderedSpots)
-    // 🆕 如果只有 2 个点，也渲染成起终点样式（A/B）
-    if (orderedSpots.length === 2) {
-      mapRef.value?.setEndpointMarker?.('start', orderedSpots[0].lon, orderedSpots[0].lat, orderedSpots[0].name)
-      mapRef.value?.setEndpointMarker?.('end', orderedSpots[1].lon, orderedSpots[1].lat, orderedSpots[1].name)
-      mapRef.value?.clearPlanPoiMarkers?.()
-    }
     list.forEach(scheme => {
       const gj = scheme.routeGeoJson
       if (!gj?.features?.[0]?.geometry?.coordinates) return
@@ -670,33 +732,48 @@ function schemeColor(s) {
   return '#888'
 }
 
+/** 🆕 预估总时长 = 移动时间（路线）+ 所有景点停留时间 */
+function calcEstimatedTotalDuration(scheme) {
+  if (!scheme) return 0
+  const moveMin = scheme.totalDurationMin || 0
+  const stayMin = store.multiPoiList.reduce((sum, p) => sum + (p.stayMinutes || p.stayDuration || 30), 0)
+  return Math.round(moveMin + stayMin)
+}
+
+/** 🆕 价值密度贪心：逐步剔除「单景点占时长最多」的点，直到剩余景点预估时长 ≤ limitMin
+ *  价值密度 = 1 / stayMinutes（停留时间越长越容易被优先剔除）
+ *  如果有评分字段，密度 = rating / stayMinutes（评分低 + 停留长 → 先踢）
+ */
+function greedyRemoveByDensity(maxRetries = 8) {
+  const original = [...store.multiPoiList]
+  let removedIds = []
+  for (let retry = 0; retry < maxRetries; retry++) {
+    if (store.multiPoiList.length < 2) break
+    // 每轮正常规划一次拿移动时间
+    const currentCoords = store.getMultiPoiCoords()
+    // 估算：用平均景点间距离 * 数量的比例放大 / 或直接调一次 planMultiPoiRoute
+    // 简化：先用 store.multiPoiList 中 stayMinutes 最大的（价值密度最低）那个剔除
+    const poiDensity = store.multiPoiList.map(p => ({
+      p,
+      stayMin: p.stayMinutes || p.stayDuration || 30,
+      density: 1 / (p.stayMinutes || p.stayDuration || 30),  // 密度 = 每 1 分钟停留价值
+    }))
+    // 价值密度最低 → 先踢（停留最长且无评分加分的）
+    poiDensity.sort((a, b) => a.density - b.density)
+    const worst = poiDensity[0]
+    removedIds.push(worst.p.id)
+    store.removeMultiPoi(worst.p.id)
+  }
+  return { remaining: [...store.multiPoiList], removedIds, originalCount: original.length }
+}
+
 async function handlePlan() {
   loading.value = true
+  durationWarn.value = null
+  failedMessage.value = ''
   try {
-    if (enableDuration.value) {
-      // 4.4 时长约束推荐
-      const candidateIds = store.multiPoiList.map(p => {
-        const m = p.id?.match(/poi_flask_(\d+)/)
-        return m ? parseInt(m[1]) : null
-      }).filter(Boolean)
-      const res = await routeApi.recommendByDuration({
-        maxDurationMin: timeLimit.value,
-        origin: null,
-        mode: travelMode.value,
-        candidatePoiIds: candidateIds.length ? candidateIds : null,
-      })
-      schemeList.value = res.schemeList
-      store.setCurrentScheme(res.schemeList[0]?.schemeId || '')
-      if (res.schemeList[0]?.durationExtra?.includedPois?.length) {
-        store.multiPoiList = res.schemeList[0].durationExtra.includedPois.map(p => ({
-          id: `poi_flask_${p.gid}`,
-          name: p.name,
-          lon: p.lon,
-          lat: p.lat,
-          stayDuration: p.stay_min,
-        }))
-      }
-    } else {
+    if (!enableDuration.value) {
+      // ========== 路径 A：正常模式（无时长约束） ==========
       if (store.multiPoiList.length < 2) return
       const res = await routeApi.planMultiPoiRoute({
         poiCoords: store.getMultiPoiCoords(),
@@ -707,9 +784,95 @@ async function handlePlan() {
         preservedOrder: sortMode.value === 'manual'
       })
       schemeList.value = res.schemeList
-      store.setCurrentScheme(res.schemeList[0].schemeId)
+      blockedComparison.value = res.blockedComparison || null
+      const defaultScheme = res.schemeList.find(s => !s.isBlocked) || res.schemeList[0]
+      store.setCurrentScheme(defaultScheme?.schemeId || '')
+
+    } else if (sortMode.value === 'tsp') {
+      // ========== 路径 B：智能推荐 + 时长约束 → 贪心自动剔除 ==========
+      let scheme = await _planOnce()
+      if (!scheme) return
+
+      let estimatedMin = calcEstimatedTotalDuration(scheme)
+      if (estimatedMin <= timeLimit.value) {
+        // ✅ 时长够，直接返回
+        return
+      }
+
+      // 🔴 超限：贪心剔除低价值景点 + 重规划
+      const _snapshot = store.multiPoiList.map(p => ({ ...p }))  // 🆕 快照，用于失败时恢复
+      const origCount = _snapshot.length
+      for (let retry = 0; retry < 8; retry++) {
+        if (store.multiPoiList.length < 2) break
+        // 踢一个停留最长的
+        const sorted = [...store.multiPoiList].sort(
+          (a, b) => (b.stayMinutes || b.stayDuration || 30) - (a.stayMinutes || a.stayDuration || 30)
+        )
+        store.removeMultiPoi(sorted[0].id)
+        // 重规划剩余的
+        scheme = await _planOnce()
+        if (!scheme) return
+        estimatedMin = calcEstimatedTotalDuration(scheme)
+        if (estimatedMin <= timeLimit.value) break
+      }
+
+      // 全踢完还超限？恢复原始景点 + 给清晰提示
+      if (store.multiPoiList.length < 2) {
+        // 🔁 恢复规划前的快照，让用户自己调整（改时长或换景点）
+        store.multiPoiList = _snapshot
+        schemeList.value = []
+        blockedComparison.value = null
+        failedMessage.value = `⚠️ 在 ${timeLimit.value} 分钟约束下，即使只保留 2 个最顺路的景点也赶不及。请：① 放宽时长限制 ② 换成更紧凑的景点 ③ 关闭时长约束`
+        return
+      }
+
+      if (store.multiPoiList.length < origCount) {
+        const removedNames = store.multiPoiList.length
+        durationWarn.value = {
+          type: 'tsp-pruned',
+          estimatedMin,
+          limitMin: timeLimit.value,
+          keptCount: store.multiPoiList.length,
+          originalCount: origCount,
+        }
+      }
+
+    } else {
+      // ========== 路径 C：自己选顺序 + 时长约束 → 保留全部，仅提示 ==========
+      let scheme = await _planOnce()
+      if (!scheme) return
+
+      const estimatedMin = calcEstimatedTotalDuration(scheme)
+      if (estimatedMin > timeLimit.value) {
+        durationWarn.value = {
+          type: 'manual-overtime',
+          estimatedMin,
+          limitMin: timeLimit.value,
+        }
+      }
     }
+  } catch (e) {
+    console.error('[handlePlan] 异常:', e)
+    failedMessage.value = e?.response?.data?.error || e.message || '规划失败'
   } finally { loading.value = false }
+}
+
+/** 🆕 内部：按当前 store 状态做一次 multi-poi 规划，返回第一个可用 scheme（或 null） */
+async function _planOnce() {
+  if (store.multiPoiList.length < 2) return null
+  const res = await routeApi.planMultiPoiRoute({
+    poiCoords: store.getMultiPoiCoords(),
+    poiNames:  store.multiPoiList.map(p => p.name || ''),
+    poiFullList: store.multiPoiList,
+    mode: travelMode.value,
+    blockedSegmentId: blockedSel.value || null,
+    preservedOrder: sortMode.value === 'manual'
+  })
+  schemeList.value = res.schemeList
+  blockedComparison.value = res.blockedComparison || null
+  const defaultScheme = res.schemeList.find(s => !s.isBlocked) || res.schemeList[0]
+  store.setCurrentScheme(defaultScheme?.schemeId || '')
+  return defaultScheme || null
 }
 
 // ========== 手动拖拽排序：拖拽结束只调 spotList，不立即重算路线 ==========
@@ -823,6 +986,69 @@ async function regenerateManual() {
 
 .plan-btn { margin-top:auto; padding:12px; font-size:14px; }
 
+/* ========== 🆕 时长智能推荐提示条 ========== */
+.duration-notice {
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.duration-notice.manual-overtime {
+  border-color: #ffc107;
+  background: linear-gradient(135deg, #fff8e1 0%, #fff 100%);
+}
+.duration-notice.tsp-pruned {
+  border-color: #90caf9;
+  background: linear-gradient(135deg, #e3f2fd 0%, #fff 100%);
+}
+.duration-notice.failed {
+  border-color: #f5c6c6;
+  background: linear-gradient(135deg, #fdecea 0%, #fff 100%);
+}
+.duration-notice .dn-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+.duration-notice .dn-icon {
+  font-size: 14px;
+  flex-shrink: 0;
+}
+.duration-notice.manual-overtime .dn-text {
+  color: #8a6d3b;
+}
+.duration-notice.tsp-pruned .dn-text {
+  color: #1565c0;
+}
+.duration-notice.failed .dn-text {
+  color: #a94442;
+}
+.duration-notice .dn-text strong {
+  font-weight: 700;
+}
+.btn-prune {
+  margin-top: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid #ffc107;
+  background: #fff3cd;
+  color: #856404;
+  border-radius: 4px;
+  font-size: 12px;
+  cursor: pointer;
+  font-weight: 600;
+  transition: background 0.15s;
+}
+.btn-prune:hover:not(:disabled) {
+  background: #ffeeba;
+}
+.btn-prune:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .right-tabs { display:flex; border-bottom:1px solid var(--color-border); flex-shrink:0; }
 .tab-btn { flex:1; padding:8px; border:none; background:transparent; font-size:12px; cursor:pointer; color:#666; border-bottom:2px solid transparent; }
 .tab-btn.active { background:var(--color-tab-bg); color:var(--color-primary); font-weight:600; border-bottom-color:var(--color-primary); }
@@ -831,6 +1057,37 @@ async function regenerateManual() {
 .right-content.timeline-wrap > :deep(*) { flex:1; min-height:0; overflow-y:auto; }
 
 .empty-card { text-align:center; color:#888; font-size:12px; }
+/* 🆕 封闭路段影响提示条 */
+.blocked-notice {
+  padding: 10px 14px !important;
+  margin-top: 8px;
+  border-radius: 6px;
+}
+.blocked-notice.unaffected {
+  border: 1px solid #b8d4e8;
+  background: linear-gradient(135deg, #eaf4fd 0%, #fff 100%);
+}
+.blocked-notice.affected {
+  border: 1px solid #f5c6c6;
+  background: linear-gradient(135deg, #fdecea 0%, #fff 100%);
+}
+.blocked-notice .bn-icon {
+  font-size: 16px;
+  margin-right: 6px;
+}
+.blocked-notice.unaffected .bn-text {
+  font-size: 12px;
+  color: #3a7ca5;
+  line-height: 1.5;
+}
+.blocked-notice.affected .bn-text {
+  font-size: 12px;
+  color: #a94442;
+  line-height: 1.5;
+}
+.blocked-notice .bn-text strong {
+  font-weight: 700;
+}
 .scheme-card { margin-top:8px; cursor:pointer; transition:all 0.15s; }
 .scheme-card.active { border-color:var(--color-primary); box-shadow:0 0 0 1px var(--color-primary); }
 .scheme-title { display:flex; align-items:center; gap:8px; font-size:13px; margin-bottom:4px; }
@@ -855,6 +1112,27 @@ async function regenerateManual() {
 .spot-idx { width:18px; height:18px; border-radius:50%; background:var(--color-primary); color:#fff; font-size:10px; font-weight:700; display:flex; align-items:center; justify-content:center; flex-shrink:0; }
 .spot-name { flex:1; color:#333; }
 .spot-stay { color:#888; font-size:11px; }
+
+/* 🆕 封闭路段影响提示条 */
+.blocked-notice {
+  padding: 10px 14px !important;
+  margin-top: 8px;
+  border-radius: 6px;
+  border: 1px solid #e8e0d5;
+  background: linear-gradient(135deg, #f8f3ec 0%, #fff 100%);
+}
+.blocked-notice .bn-icon {
+  font-size: 16px;
+  margin-right: 6px;
+}
+.blocked-notice .bn-text {
+  font-size: 12px;
+  color: #555;
+  line-height: 1.5;
+}
+.blocked-notice .bn-text strong {
+  color: var(--color-primary, #c44536);
+}
 
 .journal-card { margin-top:12px; cursor:pointer; transition:transform 0.15s; }
 .journal-card.active { box-shadow:0 0 0 2px var(--color-primary); }

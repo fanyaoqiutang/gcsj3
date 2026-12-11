@@ -31,7 +31,7 @@
         <div class="rs-ov-icon">⏱️</div>
         <div class="rs-ov-body">
           <div class="rs-ov-val">{{ scheme?.totalTravelTime || '—' }}</div>
-          <div class="rs-ov-label">预估耗时</div>
+          <div class="rs-ov-label">预估耗时<span v-if="scheme?.hasStay" class="rs-ov-sub">（含停留 {{ scheme.totalTravelTimeWithStay }}）</span></div>
         </div>
       </div>
       <div v-if="scheme?.transferCount > 0" class="rs-ov-item accent">
@@ -159,12 +159,25 @@ function safeLabel(raw) {
   if (!raw) return ''
   if (isNodeId(raw)) return ''
   // 过滤明显乱码（含大量不可打印字符或异常符号）
-  // 保留常见中文、英文、数字
   const cleaned = raw.replace(/[\uFFFD\u0000-\u001F\u007F\u200B-\u200D\uFEFF]/g, '')
   if (cleaned.length === 0) return ''
   // 如果包含异常字符过多（>30%），视为乱码
   const normalChars = (cleaned.match(/[\u4e00-\u9fa5a-zA-Z0-9\s\u3000-\u303f\uff00-\uffef.,-]/g) || []).length
   if (cleaned.length > 0 && normalChars / cleaned.length < 0.7) return ''
+
+  // 🆕 激进乱码检测：短字符串（<=8字）若无任何友好特征（常见中文词/数字/字母），
+  // 大概率是 UTF-8 被 GBK 错误解码产生的伪汉字组合（如「鑴偘賱釚」）
+  if (cleaned.length <= 8) {
+    // 友好特征：常见中文地名/交通词 / 数字 / 字母
+    const hasFriendlyWord = /(公园|广场|路|街|站|地铁|公交|博物馆|馆|塔|寺|楼|桥|门|中心|医院|学校|大学|小区|花园|商场|酒店|村|镇|区|县|市|省|终点|起点|进站|出站)/.test(cleaned)
+    const hasNumberOrLetter = /[0-9a-zA-Z]/.test(cleaned)
+    if (!hasFriendlyWord && !hasNumberOrLetter) {
+      // 再检测是否有 emoji（有 emoji 说明是 transferNote，不算纯乱码）
+      const hasEmoji = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(cleaned)
+      if (!hasEmoji) return ''
+    }
+  }
+
   return cleaned.trim()
 }
 
@@ -266,12 +279,20 @@ function mergeConsecutiveSegs(normalizedSegs) {
     // transfer 段：先 flush 前面累积的，再单独 push
     if (dispMode === 'transfer') {
       flush()
+      // 🆕 transferNote 里的站名也可能是乱码，用 safeLabel 过滤后再兜底
+      let label = seg.transferNote || ''
+      // 把 transferNote 里的乱码站名片段（冒号/空格后的内容）安全化
+      // 格式如 "🚇 从 鑴偘賱釚 出站步行" 或 "🚶 步行到 鑴偘賱釚 进站"
+      const cleanNote = label.replace(/([\u4e00-\u9fa5]{2,8})/g, (m) => {
+        const safe = safeLabel(m)
+        return safe || ''  // safe 返回空则用空串替换
+      }).replace(/\s+/g, ' ').trim()
       result.push({
         type: 'transfer',
         distanceM: seg.distanceM,
         durationSec: seg.durationSec,
         coords: seg.coords,
-        label: seg.transferNote || '步行换乘',
+        label: cleanNote || '步行换乘',
       })
       continue
     }
@@ -332,7 +353,7 @@ function fmtDuration(sec) {
   if (min < 60) return `${Math.round(min)}分钟`
   const h = Math.floor(min / 60)
   const m = Math.round(min % 60)
-  return m > 0 ? `${h}小时${m}分` : `${h}小时`
+  return `${h}小时${m}分钟`
 }
 
 /** 🔴 最终聚合后的行程段列表（UI 直接消费） */
@@ -546,6 +567,7 @@ watch(() => props.scheme?.schemeId, () => {
 .rs-ov-label {
   font-size:10px; color:#846f5b; margin-top:2px;
 }
+.rs-ov-label .rs-ov-sub { color:#aaa; font-size:9px; margin-left:2px; }
 
 /* 🔹 图例（简约国风） */
 .rs-legend {

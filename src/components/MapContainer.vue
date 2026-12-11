@@ -26,9 +26,6 @@ import Circle from 'ol/style/Circle'
 import Fill from 'ol/style/Fill'
 import Stroke from 'ol/style/Stroke'
 import Text from 'ol/style/Text'
-import Icon from 'ol/style/Icon'
-import RegularShape from 'ol/style/RegularShape'
-
 import Overlay from 'ol/Overlay'
 // 🆕 水墨小游侠角色（用 ES import，Vite 对中文文件名更可靠）
 import ROAMER_IMG from '../漫游.png'
@@ -82,35 +79,18 @@ onMounted(async () => {
     setLayerVisible,
     clearRouteAndMarkers,
     setClickMode,
-    // 🆕 端点 marker（语音 plan-route 用）
-    setEndpointMarker(which, lonWgs, latWgs) {
-      const coordMerc = wgs84ToWebMerc([lonWgs, latWgs])
-      const layer = which === 'start' ? startMarkerLayer : endMarkerLayer
-      renderEndpointMarker(layer, coordMerc, which)
-    },
-    // 🆕 把视图 fit 到两个端点中间
-    fitToEndpoints(startWgs, endWgs) {
-      if (!mapInstance) return
-      const s = wgs84ToWebMerc([startWgs.lon, startWgs.lat])
-      const e = wgs84ToWebMerc([endWgs.lon, endWgs.lat])
-      const ext = [Math.min(s[0], e[0]), Math.min(s[1], e[1]), Math.max(s[0], e[0]), Math.max(s[1], e[1])]
-      mapInstance.getView().fit(ext, { padding: [80, 80, 120, 80], maxZoom: 14 })
-    },
-    // 🆕 fit 到多个 POI
-    fitToPoiList(pois) {
-      if (!mapInstance || !pois?.length) return
-      const coords = pois.map(p => wgs84ToWebMerc([p.lon, p.lat]))
-      const xs = coords.map(c => c[0]), ys = coords.map(c => c[1])
-      const ext = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
-      mapInstance.getView().fit(ext, { padding: [80, 80, 120, 80], maxZoom: 15 })
-    },
-    // 🆕 多景点规划 waypoint marker
+    setEndpointMarker,
+    fitToEndpoints,           // ✅ 引用独立函数（不再内联）
+    fitToPoiList,             // ✅ 引用独立函数
     renderPlanPoiMarkers,
     clearPlanPoiMarkers
   }
 })
 onUnmounted(() => {
   window.removeEventListener('resize', _onWindowResize)
+  // 🆕 先清 hover 相关的定时器和事件，再销毁 mapInstance
+  _cleanupHoverHandlers()
+  // 🔴 匿名 click handler 在 setTarget(null) 时自动解绑，无需单独清理
   if (mapInstance) { mapInstance.setTarget(null); mapInstance = null }
   if (window.__mapBridge?.resetView === resetView) window.__mapBridge = null
 })
@@ -126,9 +106,11 @@ function createWmsLayer(layerId, layerName, label) {
     source: new ImageWMS({
       url: GEOSERVER_CONFIG.WMS_URL,
       params: { LAYERS: layerName, FORMAT: 'image/png', transparent: true, VERSION: '1.3.0' },
-      serverType: 'geoserver'
+      serverType: 'geoserver',
+      cacheSize: 2048   // ✅ 本地缓存 WMS 图片，减少重复请求 GeoServer
     }),
     visible: true,
+    transition: 0,      // ✅ 禁用默认 250ms 淡入淡出，visible 切换瞬间响应
     properties: { layerId, label }
   })
 }
@@ -203,7 +185,7 @@ function initMap() {
 
   popupOverlay = new Overlay({
     element: popupOverlayRef.value,
-    autoPan: { animation: { duration: 250 } },
+    autoPan: false,   // ❌ 关掉：不要每次 setPosition 就偷偷平移地图
     positioning: 'bottom-center',
     stopEvent: true,
     offset: [0, -10]
@@ -237,27 +219,22 @@ function renderPois(layer, pois) {
   console.log('[MapContainer] ✅ poiMarkerLayer:', features.length, '个 POI 要素注入完成')
 }
 
-function createPoiStyle(opacity = 1, radius = 9) {
-  return new Style({
-    image: new Circle({
-      radius,
-      fill: new Fill({ color: hexWithAlpha('#e74c3c', opacity) }),
-      stroke: new Stroke({ color: hexWithAlpha('#fff', opacity), width: 2 })
-    })
-  })
-}
-
-
 // 🌟 pointermove：cursor 切换 + 内部临时高亮（hover 画、移开消，不留残留）
 let _lastHoverPoiId = null
 let _hoverTimer = null
+let _hoverPointerMoveHandler = null   // 🆕 保存 handler 引用用于卸载时 remove
+let _hoverPointerLeaveHandler = null  // 🆕 保存 handler 引用
+
 function registerPoiHoverThrottle(poiLayer) {
-  mapInstance.on('pointermove', evt => {
-    // ✅ 主动拦截：POI 交互层关了就彻底不处理（cursor、hover 高亮全部停）
-    if (!poiLayer?.getVisible()) return
+  // 🆕 用命名函数而不是匿名，才能 remove
+  _hoverPointerMoveHandler = (evt) => {
+    // ✅ 主动拦截：POI 交互层关了 / mapInstance 已销毁 → 彻底不处理
+    if (!mapInstance || !poiLayer?.getVisible()) return
     if (_hoverTimer) return  // 节流：80ms
     _hoverTimer = setTimeout(() => {
       _hoverTimer = null
+      // 🆕 二次空值保护：定时器触发时 mapInstance 可能已被卸载
+      if (!mapInstance) return
       const hit = mapInstance.forEachFeatureAtPixel(evt.pixel, f => f, { layerFilter: l => l === poiLayer })
       const id = hit ? hit.getId() : null
       mapInstance.getTargetElement().style.cursor = id ? 'pointer' : ''
@@ -268,23 +245,30 @@ function registerPoiHoverThrottle(poiLayer) {
         emit('poi-hover', id)
       }
     }, 80)
-  })
-  // ✅ pointerleave：鼠标移出地图区域时，强制清高亮（防止边界残留）
-  mapInstance.getTargetElement().addEventListener('pointerleave', () => {
+  }
+  mapInstance.on('pointermove', _hoverPointerMoveHandler)
+
+  _hoverPointerLeaveHandler = () => {
+    if (_hoverTimer) { clearTimeout(_hoverTimer); _hoverTimer = null }
     if (_lastHoverPoiId) { _lastHoverPoiId = null; _softResetPoiMarkers() }
-    mapInstance.getTargetElement().style.cursor = ''
-  })
+    if (mapInstance?.getTargetElement()) {
+      mapInstance.getTargetElement().style.cursor = ''
+    }
+  }
+  mapInstance.getTargetElement().addEventListener('pointerleave', _hoverPointerLeaveHandler)
 }
 
-// 🔶 第九阶段：筛选后剔除景点样式（灰色虚线圆圈 + 叉号覆盖）
-function createRemovedPoiStyle() {
-  return new Style({
-    image: new Circle({
-      radius: 12,
-      fill: new Fill({ color: 'rgba(149,165,166,0.4)' }),
-      stroke: new Stroke({ color: '#7f8c8d', width: 2, lineDash: [4, 3] })
-    })
-  })
+// 🆕 卸载清理：onUnmounted 调这个
+function _cleanupHoverHandlers() {
+  if (_hoverTimer) { clearTimeout(_hoverTimer); _hoverTimer = null }
+  if (mapInstance && _hoverPointerMoveHandler) {
+    mapInstance.un('pointermove', _hoverPointerMoveHandler)
+    _hoverPointerMoveHandler = null
+  }
+  if (mapInstance?.getTargetElement() && _hoverPointerLeaveHandler) {
+    mapInstance.getTargetElement().removeEventListener('pointerleave', _hoverPointerLeaveHandler)
+    _hoverPointerLeaveHandler = null
+  }
 }
 
 function registerMapClickHandlers(poiLayer) {
@@ -386,29 +370,44 @@ function renderEndpointMarker(layer, coordMerc, type, label = '') {
   layer.getSource().clear()
   const color = type === 'start' ? '#27ae60' : '#e74c3c'
   const letter = type === 'start' ? 'A' : 'B'
-  const displayText = label || letter
 
-  // 外层发光 halo（大圆点半透明）
+  // ① 外层发光 halo（大圆点半透明）
   const halo = new Feature({ geometry: new Point(coordMerc) })
   halo.setStyle(new Style({
     image: new Circle({ radius: 22, fill: new Fill({ color: color + '44' }), stroke: new Stroke({ color: color + '88', width: 2 }) })
   }))
 
-  // 主 marker
+  // ② 主 marker：圆 + 中心 A/B 字母（✅ 永远显示字母，不受 label 影响）
   const main = new Feature({ geometry: new Point(coordMerc) })
   main.setStyle(new Style({
     image: new Circle({ radius: 14, fill: new Fill({ color }), stroke: new Stroke({ color: '#fff', width: 3 }) }),
     text: new Text({
-      text: displayText.length > 6 ? displayText.slice(0, 6) + '…' : displayText,
-      offsetY: -24,
-      font: 'bold 13px sans-serif',
-      fill: new Fill({ color: '#222' }),
-      stroke: new Stroke({ color: '#fff', width: 3 }),
-      overflow: true
+      text: letter,                          // ✅ 固定 A/B，不是 label
+      font: 'bold 14px sans-serif',          // 圆内字母，不需要 offsetY
+      fill: new Fill({ color: '#fff' }),
+      stroke: new Stroke({ color, width: 2 }) // 深色描边防止在底图上看不清
     })
   }))
 
-  layer.getSource().addFeatures([halo, main])
+  // ③ POI 名标签（独立 labelFeat，和 waypoint 保持一致）
+  const features = [halo, main]
+  if (label) {
+    const labelFeat = new Feature({ geometry: new Point(coordMerc) })
+    const displayLabel = label.length > 8 ? label.slice(0, 8) + '…' : label
+    labelFeat.setStyle(new Style({
+      text: new Text({
+        text: displayLabel,
+        offsetY: -28,
+        font: 'bold 12px sans-serif',
+        fill: new Fill({ color: '#222' }),
+        stroke: new Stroke({ color: '#fff', width: 3 }),
+        overflow: true
+      })
+    }))
+    features.push(labelFeat)
+  }
+
+  layer.getSource().addFeatures(features)
 }
 
 // 🆕 多景点规划：渲染编号 waypoint marker
@@ -462,6 +461,33 @@ function clearPlanPoiMarkers() {
   planPoiMarkerLayer?.getSource().clear()
 }
 
+// ============= 🔴 视图适配（抽成独立函数，__mapBridge 和 defineExpose 共用） =============
+function fitToEndpoints(startWgs, endWgs) {
+  if (!mapInstance) return
+  const s = wgs84ToWebMerc([startWgs.lon, startWgs.lat])
+  const e = wgs84ToWebMerc([endWgs.lon, endWgs.lat])
+  const ext = [Math.min(s[0], e[0]), Math.min(s[1], e[1]), Math.max(s[0], e[0]), Math.max(s[1], e[1])]
+  mapInstance.getView().fit(ext, { padding: [80, 80, 120, 80], maxZoom: 14 })
+}
+
+function fitToPoiList(poisOrCoords) {
+  if (!mapInstance || !poisOrCoords?.length) return
+  // 兼容两种传法：POI 对象数组 [{lon,lat}] 或 坐标数组 [[lon,lat]]
+  const coords = poisOrCoords[0]?.lon != null
+    ? poisOrCoords.map(p => wgs84ToWebMerc([p.lon, p.lat]))
+    : poisOrCoords.map(c => wgs84ToWebMerc(c))
+  const xs = coords.map(c => c[0]), ys = coords.map(c => c[1])
+  const ext = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
+  mapInstance.getView().fit(ext, { padding: [80, 80, 120, 80], maxZoom: 15 })
+}
+
+/** 🔴 暴露给父组件的起终点 marker 接口（from window.__mapBridge 抽出） */
+function setEndpointMarker(which, lonWgs, latWgs, label = '') {
+  const coordMerc = wgs84ToWebMerc([lonWgs, latWgs])
+  const layer = which === 'start' ? startMarkerLayer : endMarkerLayer
+  renderEndpointMarker(layer, coordMerc, which, label)
+}
+
 // ========== 🆕 多方案路线（按 segments 分段渲染不同线型） ==========
 function addRouteOption(option) {
   const source = routeLayer.getSource()
@@ -504,13 +530,6 @@ function setActiveRoute(id) {
     f.setStyle(buildSegStyle(segMode, isActive))
   })
 }
-function setRouteVisibility(optionId, visible) {
-  routeLayer.getSource().getFeatures().filter(f => f.get('optionId') === optionId).forEach(f => {
-    const isActive = f.get('optionId') === activeRouteIdRef
-    f.setStyle(visible ? buildSegStyle(f.get('segMode') || 'walk', isActive) : new Style({ geometry: undefined }))
-  })
-}
-
 /** 🆕 按段 mode 构建线型 —— 完全匹配图例定义
  *  walk    → 绿色实线（#27ae60）
  *  metro   → 蓝色粗实线（#3498db）
@@ -596,34 +615,39 @@ function renderBlockedSegment(s) {
     console.warn('[renderBlockedSegment] 无有效坐标，跳过渲染:', s?.segmentId)
     return
   }
-  const f = new Feature({ geometry: new LineString(coords.map(c => wgs84ToWebMerc(c))) })
+  const mercCoords = coords.map(c => wgs84ToWebMerc(c))
+  const f = new Feature({ geometry: new LineString(mercCoords) })
   f.set('segmentId', s.segmentId)
-  f.setStyle(new Style({ stroke: new Stroke({ color:'#e74c3c', width:8, lineCap:'butt', lineDash:[12,8] }) }))
+  f.set('blockedName', s.name || '封闭路段')
+
+  // 🆕 双层样式：底层粗红虚线 + 上层半透明警示条 + 中间文字标签
+  const midIdx = Math.floor(mercCoords.length / 2)
+  const midCoord = mercCoords[midIdx] || mercCoords[0]
+
+  const labelFeat = new Feature({ geometry: new Point(midCoord) })
+  labelFeat.setStyle(new Style({
+    image: new Circle({ radius: 12, fill: new Fill({ color: '#e74c3c' }), stroke: new Stroke({ color: '#fff', width: 2 }) }),
+    text: new Text({
+      text: '🚧',
+      font: 'bold 14px sans-serif',
+      offsetY: -2,
+      fill: new Fill({ color: '#fff' }),
+    }),
+    zIndex: 50
+  }))
+
+  f.setStyle([
+    // 底层：粗实色条（增加视觉存在感）
+    new Style({ stroke: new Stroke({ color: 'rgba(231,76,60,0.25)', width: 14, lineCap: 'round' }), zIndex: 40 }),
+    // 中层：醒目红色虚线
+    new Style({ stroke: new Stroke({ color: '#e74c3c', width: 6, lineCap: 'round', lineDash: [10, 6] }), zIndex: 41 }),
+  ])
   blockedLayer.getSource().addFeature(f)
-}
-function renderDetourRoute(gj) {
-  detourLayer.getSource().clear()
-  const fs = gj.features.map(ft => {
-    const f = new Feature({ geometry: new LineString(ft.geometry.coordinates.map(c => wgs84ToWebMerc(c))) })
-    f.setStyle(new Style({ stroke: new Stroke({ color:'#9b59b6', width:7, lineCap:'round', lineJoin:'round', lineDash:[4,2] }) }))
-    return f
-  })
-  detourLayer.getSource().addFeatures(fs)
-  const ext = detourLayer.getSource().getExtent()
-  if (ext && ext.every(v => v !== Infinity)) {
-    // 🔴 不写死 maxZoom，让 View 构造时的 maxZoom 接管
-    mapInstance.getView().fit(ext, { padding:[80,80,80,80], duration:600, constrainResolution: true })
-    setTimeout(_clampViewToExtent, 650)
-  }
+  blockedLayer.getSource().addFeature(labelFeat)
 }
 function clearBlockedAndDetour() { blockedLayer?.getSource().clear(); detourLayer?.getSource().clear() }
 
 // ========== 🌟 POI 高亮 / 淡化 / 收藏光晕（景点库双向联动） ==========
-const ORIGINAL_POI_OPACITY = 1
-const DIM_POI_OPACITY     = 0.25
-const HIGHLIGHT_RADIUS    = 13
-const DIM_RADIUS          = 7
-
 function getPoiLayer() {
   return mapInstance.getLayers().getArray().find(l => l.get('layerId') === 'poi-marker')
 }
@@ -631,15 +655,6 @@ function getPoiLayer() {
 function _getAllPoiFeatures() {
   return getPoiLayer()?.getSource().getFeatures() || []
 }
-/** 在 poiInteractionLayer 画交互反馈 Feature */
-function _addInteractionFeature(coordMerc, style, poiId) {
-  if (!poiInteractionLayer) return
-  const f = new Feature({ geometry: new Point(coordMerc) })
-  f.setStyle(style)
-  if (poiId) f.setId('interaction_' + poiId)
-  poiInteractionLayer.getSource().addFeature(f)
-}
-
 /** 🔴 精准清除：只删 featureId 以指定前缀开头的，不动其他 */
 function _clearFeaturesByPrefix(prefix) {
   if (!poiInteractionLayer) return
@@ -699,23 +714,63 @@ function highlightPoiMarker(id) {
   const coord = target.getGeometry().getCoordinates()
   poiInteractionLayer.getSource().addFeature(_redCircleFeature(coord, '__hover_' + id))
 }
-/** 只给选中的叠加金色光晕 —— 只替换 __halo_ 前缀的，保留暗红 __hover_ 高亮 */
-function dimOtherPoiMarkers(ids) {
-  if (!poiInteractionLayer) return
+/** 只给选中的叠加金色光晕 —— 同时支持 id + name 匹配（id 可能来自 mock/flask/gs 三套） */
+function dimOtherPoiMarkers(idsOrPois) {
+  if (!poiInteractionLayer) { console.warn('[dimOtherPoiMarkers] ❌ poiInteractionLayer 不存在！'); return }
   _clearFeaturesByPrefix('__halo_')
-  if (!ids || ids.length === 0) return
-  const set = new Set(ids)
-  _getAllPoiFeatures().forEach(f => {
-    if (!set.has(f.getId())) return
+  if (!idsOrPois || idsOrPois.length === 0) return
+
+  // ⭐ 构造匹配集合：id + name 双保险
+  const idSet = new Set()
+  const nameSet = new Set()
+  for (const item of idsOrPois) {
+    if (typeof item === 'string') idSet.add(item)
+    else if (item) {
+      if (item.id)   idSet.add(String(item.id))
+      if (item.name) nameSet.add(item.name)
+    }
+  }
+  const allF = _getAllPoiFeatures()
+  console.log('[dimOtherPoiMarkers] input:', idsOrPois.length, 'pois → layer:', allF.length, 'features · nameSet:', [...nameSet])
+
+  let matched = 0
+  allF.forEach(f => {
+    const fid = String(f.getId())
+    const poiData = f.get('poiData') || {}
+    const fname = (poiData.name || '').trim()
+    // 三层匹配：id 精确 / name 精确 / name 互相包含
+    let hit = idSet.has(fid) || nameSet.has(fname)
+    if (!hit && fname) {
+      for (const n of nameSet) {
+        if (n && (fname.includes(n) || n.includes(fname))) { hit = true; break }
+      }
+    }
+    if (!hit) return
+    matched++
     const coord = f.getGeometry().getCoordinates()
     const haloFeature = new Feature({ geometry: new Point(coord) })
-    haloFeature.setId('__halo_' + f.getId())
+    haloFeature.setId('__halo_' + fid)
     haloFeature.setStyle([
-      new Style({ image: new Circle({ radius: 20, fill: new Fill({ color: 'rgba(241,196,15,0.25)' }), stroke: new Stroke({ color: '#f1c40f', width: 2, lineDash: [4, 3] }) }), zIndex: 5 }),
-      new Style({ image: new Circle({ radius: 14, fill: new Fill({ color: 'transparent' }), stroke: new Stroke({ color: '#f1c40f', width: 3 }) }), zIndex: 6 })
+      // 外圈：扩散淡金色（告诉用户这个 POI 被选中了）
+      new Style({ image: new Circle({ radius: 22, fill: new Fill({ color: 'rgba(241,196,15,0.35)' }), stroke: new Stroke({ color: '#f1c40f', width: 2, lineDash: [4, 3] }) }), zIndex: 12 }),
+      new Style({ image: new Circle({ radius: 12, fill: new Fill({ color: '#f1c40f' }), stroke: new Stroke({ color: '#fff', width: 3 }) }), zIndex: 13 })
     ])
     poiInteractionLayer.getSource().addFeature(haloFeature)
   })
+  // ⚡⚡⚡ 延迟一帧强制重绘：解决 keep-alive + transition 导致的 canvas 不刷新
+  // 同步 changed() 可能被 Vue transition 的 opacity 过渡吞掉，下一个宏任务才能稳定
+  setTimeout(() => {
+    try {
+      poiInteractionLayer.getSource().changed()
+      poiInteractionLayer.changed()
+      mapInstance?.renderSync()
+    } catch (_) {}
+  }, 16)  // ~1 帧
+  if (matched === 0 && allF.length > 0) {
+    const sample = allF.slice(0, 3).map(f => (f.get('poiData') || {}).name)
+    console.warn('[dimOtherPoiMarkers] ⚠️ 0 matched！nameSet=', [...nameSet], '示例 feature name=', sample)
+  }
+  console.log('[dimOtherPoiMarkers] ✅ matched:', matched, '/', idsOrPois.length)
 }
 /** 收藏 POI 金色光晕标记（叠加在 fav-marker 层） */
 function renderFavMarkers(favIds) {
@@ -737,51 +792,29 @@ function renderFavMarkers(favIds) {
 }
 
 // ========== 🔶 第九阶段：剔除景点高亮 ==========
-/**
- * 高亮被时长约束剔除的 POI（灰色虚线标记）
- * @param {Array<string>} removedPoiIds
- */
-/** 高亮被时长约束剔除的 POI（灰色虚线标记，画在顶层 poiInteractionLayer） */
-function highlightRemovedPois(removedPoiIds) {
-  if (!removedPoiIds || !removedPoiIds.length || !poiInteractionLayer) return
-  const set = new Set(removedPoiIds)
-  // 先清除之前的剔除标记
-  poiInteractionLayer.getSource().getFeatures().forEach(f => {
-    if (f.get('isRemoved')) poiInteractionLayer.getSource().removeFeature(f)
-  })
-  _getAllPoiFeatures().forEach(f => {
-    if (set.has(f.getId())) {
-      const coord = f.getGeometry().getCoordinates()
-      const ghostImg = new Circle({
-        radius: 14, fill: new Fill({ color: 'rgba(149,165,166,0.3)' }), stroke: new Stroke({ color: '#7f8c8d', width: 2, lineDash: [4, 3] })
-      })
-      const feat = new Feature({ geometry: new Point(coord) })
-      feat.setStyle(new Style({ image: ghostImg, zIndex: 5 }))
-      feat.set('isRemoved', true)
-      poiInteractionLayer.getSource().addFeature(feat)
-    }
-  })
-  if (store.isDebugMode) console.log('[MapContainer] 高亮剔除景点:', removedPoiIds)
-}
-
-/** 清除剔除高亮 */
-function clearRemovedPoiHighlights() {
-  if (!poiInteractionLayer) return
-  poiInteractionLayer.getSource().getFeatures().forEach(f => {
-    if (f.get('isRemoved')) poiInteractionLayer.getSource().removeFeature(f)
-  })
-}
-
 // ========== 清除 / 暴露 ==========
 function clearRouteAndMarkers() {
-  startMarkerLayer?.getSource().clear(); endMarkerLayer?.getSource().clear()
-  routeLayer?.getSource().clear(); clearBlockedAndDetour()
-  // 🔴 清除顶层交互反馈（hover/筛选淡化/剔除/收藏）
-  poiInteractionLayer?.getSource().clear()
-  favMarkerLayer?.getSource().clear()
-  // ❌ 不再自动清 planPoiMarkerLayer —— waypoint 高亮是独立的，由 clearPlanPoiMarkers 单独控制
-  startPoint.value = null; endPoint.value = null; activeRouteIdRef = null
-  // multiPickPoints.value = []  // 多点选点功能暂未上线，注释掉
+  // ✅ 完全清空本次规划结果 —— 和 MultiSpotPlanPage.doClearAll() 按钮行为一致
+  // 清路线矢量
+  routeLayer?.getSource().clear()
+  // 清 waypoint 编号 1/2/3（规划结果的一部分）
+  planPoiMarkerLayer?.getSource().clear()
+  // 清起终点 A/B marker
+  startMarkerLayer?.getSource().clear()
+  endMarkerLayer?.getSource().clear()
+  // 清封闭路段高亮
+  clearBlockedAndDetour?.()
+
+  // ❌ 不动这些 —— 非规划结果（景点状态/全局配置）
+  // poiInteractionLayer 保留（POI hover/光晕/淡化是景点状态，不是路线结果）
+  // favMarkerLayer 保留（收藏 marker 是景点状态）
+  // poiMarkerLayer / WMS 图层 保留（原始 POI 点位层）
+  // 图层开关、视野 不动
+
+  activeRouteIdRef = null
+  // ✅ 彻底清空起终点坐标（规划结果的一部分）
+  startPoint.value = null
+  endPoint.value = null
 }
 /** 单独清一个端点的 marker（start / end），供 PointPlanPage 单点清空 */
 function clearEndpointMarker(which) {
@@ -796,26 +829,26 @@ function clearEndpointMarker(which) {
 // clearAll 是 clearRouteAndMarkers 的别名（页面统一调 clearAll）
 const clearAll = clearRouteAndMarkers
 
-// ========== 🧭 路线漫游标记（Overlay 方式 + CSS 呼吸动效） ==========
+function setClickMode(mode) {
+  if (['pick-endpoint', 'click-poi'].includes(mode)) {
+    currentClickMode.value = mode
+  }
+  if (mode !== 'click-poi') clearPersistHighlight()
+}
+function flyToPoi(lon, lat, targetZoom = 15) {
+  if (!mapInstance) return
+  const zoom = Math.max(GEOSERVER_CONFIG.MIN_ZOOM, Math.min(GEOSERVER_CONFIG.MAX_ZOOM, targetZoom))
+  mapInstance.getView().animate({ center: wgs84ToWebMerc([lon, lat]), zoom, duration: 600 })
+  setTimeout(_clampViewToExtent, 650)
+}
+
+// ========== 🧭 路线漫游标记（Overlay + 水墨小游侠 + 呼吸动效） ==========
 let _roamOverlay = null
 let _roamEl = null
-let _roamLastCoord = null
-let _roamTrailLayer = null
 
 function createRoamMarker(lon, lat) {
   if (!mapInstance) return
   const coord = wgs84ToWebMerc([lon, lat])
-  _roamLastCoord = coord
-
-  // 脚印拖尾层
-  if (!_roamTrailLayer) {
-    _roamTrailLayer = new VectorLayer({ source: new VectorSource(), visible: true, properties: { layerId: 'roam-trail', label: '漫游脚印', zIndex: 15 } })
-    mapInstance.addLayer(_roamTrailLayer)
-  } else {
-    _roamTrailLayer.getSource().clear()
-  }
-
-  // Overlay 方式：圆形裁剪容器 + 水墨小游侠
   if (_roamOverlay) { mapInstance.removeOverlay(_roamOverlay); _roamOverlay = null }
   _roamEl = document.createElement('div')
   _roamEl.className = 'roamer-overlay'
@@ -834,36 +867,12 @@ function createRoamMarker(lon, lat) {
 
 function updateRoamMarker(lon, lat) {
   if (!_roamOverlay) return
-  const coord = wgs84ToWebMerc([lon, lat])
-  _roamOverlay.setPosition(coord)
-  if (_roamLastCoord && _roamEl) {
-    const dx = coord[0] - _roamLastCoord[0]
-    const dy = coord[1] - _roamLastCoord[1]
-    const dist = Math.hypot(dx, dy)
-    if (dist > 250) {
-      _roamTrailLayer?.getSource()?.addFeature(new Feature({ geometry: new Point(_roamLastCoord), style: new Style({ image: new Circle({ radius: 5, fill: new Fill({ color: 'rgba(60,40,20,0.28)' }) }), zIndex: 14 }) }))
-      _roamLastCoord = coord
-    }
-  }
+  _roamOverlay.setPosition(wgs84ToWebMerc([lon, lat]))
 }
 
 function clearRoamMarker() {
   if (_roamOverlay && mapInstance) { mapInstance.removeOverlay(_roamOverlay); _roamOverlay = null }
-  _roamEl = null; _roamLastCoord = null
-  _roamTrailLayer?.getSource()?.clear()
-}
-function setClickMode(mode) {
-  if (['pick-endpoint', 'click-poi'].includes(mode)) {
-    currentClickMode.value = mode
-  }
-  if (mode !== 'click-poi') clearPersistHighlight()
-}
-function flyToPoi(lon, lat, targetZoom = 15) {
-  if (!mapInstance) return
-  // 🔴 zoom 夹在配置的 minZoom/maxZoom 之间
-  const zoom = Math.max(GEOSERVER_CONFIG.MIN_ZOOM, Math.min(GEOSERVER_CONFIG.MAX_ZOOM, targetZoom))
-  mapInstance.getView().animate({ center: wgs84ToWebMerc([lon, lat]), zoom, duration: 600 })
-  setTimeout(_clampViewToExtent, 650)
+  _roamEl = null
 }
 
 // ========== 📍 分段路线高亮（RouteSummary 点击联动） ==========
@@ -888,16 +897,6 @@ function highlightRouteSegment(coordsWgs, color = '#e74c3c') {
 /** 清除分段高亮 */
 function clearRouteSegmentHighlight() {
   routeHighlightLayer?.getSource().clear()
-}
-function panPopupIntoView(lon, lat) {
-  // 将 OpenLayers Overlay 自动平移到中心偏下，保证弹窗不被侧边栏挡住
-  const coordMerc = wgs84ToWebMerc([lon, lat])
-  mapInstance.getView().animate({
-    center: coordMerc,
-    duration: 400,
-    // 🔶 加上 offset：左栏310px + 右栏340px = 地图中心要偏移 (340-310)/2 = 15px？其实 flex 居中就好
-    // 简单做法：flyToPoi 已经能保证点位可见，autoPan 用 OpenLayers 原生方式
-  })
 }
 /** 复位视图：彻底重置到成都中心 + zoom，清除 fit 残留锁定 */
 function resetView() {
@@ -942,22 +941,24 @@ defineExpose({
   // 路线相关
   addRouteOption, setActiveRoute, fitAllRoutes,
   // 起终点 / 清空
-  clearRouteAndMarkers, clearAll, clearEndpointMarker,
+  clearRouteAndMarkers, clearAll, clearEndpointMarker, setEndpointMarker,
   // 封闭道路仿真
   renderBlockedSegment, clearBlockedAndDetour,
-  // POI 交互反馈层（PoiGallery / TripTimeline / RouteSummary 依赖）
+  // POI 交互反馈层
   flyToPoi, highlightPoiMarker, resetPoiMarkers,
   dimOtherPoiMarkers, renderFavMarkers,
-  // 🔴 持久高亮（点击弹窗保持到关闭才清除）
+  // 持久高亮
   setPersistHighlight, clearPersistHighlight,
-  // 漫游 marker（TripTimeline 路线漫游控件驱动）
+  // 漫游 marker
   createRoamMarker, updateRoamMarker, clearRoamMarker,
-  // 🆕 多景点规划 waypoint marker
+  // 多景点规划 waypoint
   renderPlanPoiMarkers, clearPlanPoiMarkers,
-  // 🆕 RouteSummary 分段点击联动（高亮 + 清除）
+  // RouteSummary 分段点击联动
   highlightRouteSegment, clearRouteSegmentHighlight,
-  // 🆕 地图点位 Overlay 弹窗
-  showPopupAt, hidePopup
+  // 地图点位 Overlay 弹窗
+  showPopupAt, hidePopup,
+  // 🔴 视图适配（之前只在 __mapBridge 里，defineExpose 缺失！）
+  fitToEndpoints, fitToPoiList
 })
 </script>
 

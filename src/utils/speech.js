@@ -1,12 +1,23 @@
 /**
- * Web Speech API 统一封装（TTS 播报 + ASR 识别）
- * 互斥保证：同一时间只存在一个语音实例（TTS 播报时禁止启动 ASR，反之亦然）
- * 单例模式：全局只有一个 speechSynthesis / SpeechRecognition 实例
+ * 语音统一封装
+ * TTS：Web Speech API 本地合成（全浏览器支持）
+ * ASR：MediaRecorder 录音 → 后端代理腾讯云（国内通用 ⭐ 优先）
+ *      fallback: webkitSpeechRecognition（Chrome 翻墙能用）
  */
+
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:5000').replace(/\/$/, '')
 
 // ========== 浏览器能力探测 ==========
 export const hasTTS = () => typeof window !== 'undefined' && 'speechSynthesis' in window
-export const hasASR = () => typeof window !== 'undefined' && ('webkitSpeechRecognition' in window || 'SpeechRecognition' in window)
+export const hasMediaRecorder = () => {
+  if (typeof window === 'undefined') return false
+  return 'MediaRecorder' in window && !!navigator.mediaDevices?.getUserMedia
+}
+export const hasNativeASR = () => {
+  if (typeof window === 'undefined') return false
+  return 'webkitSpeechRecognition' in window || 'SpeechRecognition' in window
+}
+export const hasASR = () => hasMediaRecorder() || hasNativeASR()
 
 // ========== 内部互斥锁 ==========
 let _ttsSpeaking = false
@@ -160,142 +171,261 @@ export function stopSpeak() {
 export function isSpeaking() { return _ttsSpeaking }
 
 // ========== ASR：识别 / 停止 ==========
-// 固定指令集（正则匹配）
-const COMMAND_RULES = [
-  { re: /打开.{0,4}(地铁|线路)|开启.{0,4}(地铁|线路)/i,   action: 'layer:metro:on'     },
-  { re: /关闭.{0,4}(地铁|线路)|关闭.{0,4}地铁/i,          action: 'layer:metro:off'    },
-  { re: /打开.{0,4}(poi|景点|兴趣点)|开启.{0,4}(poi|景点)/i, action: 'layer:poi:on'    },
-  { re: /关闭.{0,4}(poi|景点|兴趣点)|关闭.{0,4}poi/i,     action: 'layer:poi:off'      },
-  { re: /关闭.{0,4}所有.{0,4}图层|隐藏.{0,4}所有.{0,4}图层|全部.{0,4}关闭/i, action: 'layer:all:off' },
-  { re: /清除.{0,4}路线|清空.{0,4}路线|删除.{0,4}路线/i,  action: 'route:clear'        },
-  { re: /地图.{0,4}复位|地图.{0,4}重置|回到.{0,4}成都/i,  action: 'map:reset'          },
-]
-
 /**
  * 启动语音识别
- * @param {(text: string) => void} onPartial   实时中间结果
- * @param {(text: string) => void} onFinal     🆕 主回调：任何 final 文本都抛过来（推荐用这个）
- * @param {(action: string, rawText: string) => void} onMatched  兼容旧固定指令（兜底）
- * @param {(msg: string) => void} onStatus     状态回调（提示用户）
- * @returns {{ ok: boolean, reason?: string }}
+ * 策略：MediaRecorder + FunASR 离线后端 ⭐ 优先（不受网络影响，支持长语音）
+ *       → 兜底 webkitSpeechRecognition（Chrome/Edge 内置，国内可能网络错误）
+ *       → 最后唤起文本输入框
+ * @param {Object} opts
+ * @param {Function} opts.onPartial  临时字幕
+ * @param {Function} opts.onFinal    最终文字
+ * @param {Function} opts.onStatus   状态提示文字
+ * @param {Function} opts.onError    错误（code）
+ * @param {Function} opts.onFallbackToText 原生不可用时回调，唤起文本输入
  */
-export function startListen({ onPartial, onFinal, onMatched, onStatus }) {
-  if (!hasASR()) return { ok: false, reason: '仅 Chrome 支持' }
-  if (_ttsSpeaking) return { ok: false, reason: '正在播报，请先停止' }
+export function startListen(opts) {
+  if (_ttsSpeaking) return { ok: false, reason: '正在播报' }
   if (_asrListening) return { ok: false, reason: '已经在收音中' }
 
+  // ⭐ 1. MediaRecorder + FunASR 离线后端（最稳，长语音支持好）
+  if (hasMediaRecorder()) {
+    console.log('[ASR] 🎙️ 走【MediaRecorder + FunASR 离线后端】通道')
+    return _startBackend(opts)
+  }
+
+  // 2. 浏览器原生（Chrome/Edge 内置，国内可能因为网络失败）
+  if (hasNativeASR()) {
+    console.log('[ASR] 🎙️ 走【原生 webkitSpeechRecognition】通道')
+    return _startNative(opts, false)
+  }
+
+  // 3. 最后兜底：文本输入
+  console.warn('[ASR] 🔴 无可用语音能力，走【文本输入】通道')
+  opts.onStatus?.('⚠️ 浏览器不支持语音识别，请直接输入文字')
+  opts.onFallbackToText?.()
+  return { ok: false, reason: 'no_asr' }
+}
+
+// ======= 引擎 1：MediaRecorder + FunASR 离线后端 ⭐ 默认 =======
+let _mr = null, _stream = null, _chunks = []
+let _recTimer = null, _recStart = 0, _secTicker = null
+
+function _startBackend({ onPartial, onFinal, onStatus, onError, onFallbackToText }, autoFallback = false) {
+  _asrListening = true
+  _chunks = []
+  _recStart = Date.now()
+  onStatus?.('🎙️ 开始录音…（最长 30 秒，说完点小熊猫停止）')
+
+  navigator.mediaDevices.getUserMedia({ audio: true })
+    .then(stream => {
+      _stream = stream
+      // ⭐ 诊断：检查 track 是否真正活跃
+      const tracks = stream.getAudioTracks()
+      console.log('[ASR] 🎤 音频 tracks:', tracks.length, tracks.map(t => ({ enabled: t.enabled, readyState: t.readyState, label: t.label })))
+      if (tracks.length === 0 || tracks.every(t => !t.enabled || t.readyState !== 'live')) {
+        console.warn('[ASR] ⚠️ 音频 track 不可用，录音可能失败！')
+      }
+
+      // ⭐ 选择 mimeType：优先简单的 audio/webm（Edge/Chrome 兼容性最好）
+      let mime = 'audio/webm'
+      // 顺序调整：先试 audio/webm（无 codec 限制），再试 opus
+      for (const c of ['audio/webm', 'audio/webm;codecs=opus', 'audio/webm;codecs=vp8', 'audio/ogg;codecs=opus']) {
+        if (MediaRecorder.isTypeSupported?.(c)) { mime = c; break }
+      }
+      console.log('[ASR Backend] mime:', mime)
+      _mr = new MediaRecorder(stream, { mimeType: mime })
+
+      // ⭐ dataavailable 加诊断日志
+      _mr.ondataavailable = (e) => {
+        if (e.data?.size > 0) {
+          _chunks.push(e.data)
+          console.log('[ASR] 📦 chunk +', e.data.size, 'B  (total chunks:', _chunks.length, ', total bytes:', _chunks.reduce((s, c) => s + c.size, 0), ')')
+        }
+      }
+      _mr.onstop = async () => { await _finalizeBackend({ onPartial, onFinal, onStatus, onError, onFallbackToText }) }
+      _mr.onerror = (e) => {
+        console.error('[ASR] MediaRecorder 错误:', e)
+        _cleanup(); _asrListening = false
+        onError?.('record_error')
+        _tryFallbackToText({ onStatus, onError, onFallbackToText }, '⚠️ 录音出错，请改为文字输入')
+      }
+
+      _mr.start(1000)
+      let sec = 0
+      _secTicker = setInterval(() => { sec++; onPartial?.(`🎤 ${sec}s…`) }, 1000)
+      _recTimer = setTimeout(() => {
+        if (_mr?.state === 'recording') { onStatus?.('⏰ 30 秒到'); _mr.stop() }
+      }, 30000)
+    })
+    .catch(err => {
+      console.error('[ASR] 麦克风权限:', err)
+      _asrListening = false; onError?.('no_permission')
+      onStatus?.('⚠️ 无法访问麦克风')
+    })
+  return { ok: true }
+}
+
+async function _finalizeBackend({ onPartial, onFinal, onStatus, onError, onFallbackToText }) {
+  clearTimeout(_recTimer); clearInterval(_secTicker)
+  const t = (Date.now() - _recStart) / 1000
+
+  // ⭐ 诊断：录音数据量
+  const totalBytes = _chunks.reduce((s, c) => s + c.size, 0)
+  console.log('[ASR FunASR] 🎙️ 录音', t.toFixed(1), 's | chunks:', _chunks.length, '| total:', totalBytes, 'B')
+
+  if (t < 0.5) { _tryFallbackToText({ onStatus, onError, onFallbackToText }, '⚠️ 录音时间太短，请改为文字输入'); return }
+
+  // ⭐ 关键：如果录音数据量异常小（< 10KB），说明没录到有效音频
+  if (totalBytes < 10240) {
+    console.warn('[ASR FunASR] ⚠️ 录音数据量异常小（< 10KB），可能没录到有效音频')
+    _cleanup(); _asrListening = false
+    _tryFallbackToText({ onStatus, onError, onFallbackToText }, '⚠️ 没录到有效声音，请靠近麦克风或改为文字输入')
+    return
+  }
+
+  onPartial?.('⏳ 离线识别中…'); onStatus?.('⏳ 上传 FunASR…')
+  const blob = new Blob(_chunks, { type: _mr?.mimeType || 'audio/webm' })
+  _cleanup(); _asrListening = false
+
+  try {
+    const form = new FormData()
+    form.append('audio', blob, 'rec.webm')
+    const resp = await fetch(`${API_BASE}/api/asr/transcribe`, { method: 'POST', body: form })
+    const data = await resp.json()
+    console.log('[ASR FunASR] 后端返回:', resp.status, data)
+    onStatus?.('')
+
+    // FunASR 返回格式：{code, text, msg?}
+    if (data.code === 200 && data.text) {
+      const text = data.text.trim()
+      console.log('[ASR FunASR] ✅ 离线识别成功:', text)
+      onFinal?.(text)
+    } else if (data.code === 201) {
+      console.warn('[ASR FunASR] 没识别到有效文字')
+      onError?.('empty_result')
+      _tryFallbackToText({ onStatus, onError, onFallbackToText }, '⚠️ 没听清，改为文字输入吧')
+    } else if (data.code === 503) {
+      // 模型还在加载中（首次启动 Flask 需要等 ~30-60s）
+      console.warn('[ASR FunASR] ⏳ 模型加载中，请稍后再试')
+      onStatus?.('⚠️ FunASR 模型加载中，稍等几秒再试…')
+      onError?.('model_loading')
+      _tryFallbackToText({ onStatus, onError, onFallbackToText }, '⚠️ FunASR 模型首次加载中（~30s），先改为文字输入')
+    } else {
+      console.warn('[ASR FunASR] ❌', data.msg || '识别失败', '(HTTP', resp.status, ')')
+      onError?.('transcribe_fail')
+      _tryFallbackToText({ onStatus, onError, onFallbackToText }, `⚠️ ${data.msg || '离线识别失败'}，改为文字输入`)
+    }
+  } catch (e) {
+    console.error('[ASR FunASR] ❌ 上传/后端异常:', e)
+    onError?.('upload_fail')
+    _tryFallbackToText({ onStatus, onError, onFallbackToText }, '⚠️ 后端连接失败，请改为文字输入')
+  }
+}
+
+function _cleanup() {
+  clearTimeout(_recTimer); clearInterval(_secTicker)
+  if (_stream) { _stream.getTracks().forEach(t => t.stop()); _stream = null }
+  _mr = null; _chunks = []
+}
+
+// ======= 引擎 2：原生 webkitSpeechRecognition（Chrome/Edge 内置） =======
+function _startNative(opts, fallbackToBackend = true) {
+  const { onPartial, onFinal, onStatus, onError, onFallbackToText } = opts
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition
   const rec = new SR()
-  rec.lang = 'zh-CN'
-  rec.interimResults = true
-  rec.continuous = false    // 🎯 关键！false = 说完安静后自动停，不自动重启
-  rec.maxAlternatives = 1
+  rec.lang = 'zh-CN'; rec.interimResults = true; rec.continuous = true; rec.maxAlternatives = 1
+  _recognitionInstance = rec; _asrListening = true
+  onStatus?.('🎙️ 请说话…')
+  let finalText = '', dispatched = false
 
-  _recognitionInstance = rec
-  _asrListening = true
-  onStatus?.('🎙️ 请说话…（说完点麦克风停止）')
-
-  let finalText = ''
-  let hasDispatched = false
-  let _manuallyStopped = false   // 🆕 手动停止标志
-
-  // 🆕 最长 10 秒强制停止（防浏览器一直等）
-  const forceStopTimer = setTimeout(() => {
-    if (_asrListening && !hasDispatched) {
-      console.log('[ASR] ⏰ 超时 10s，强制停止')
-      _manuallyStopped = true
-      try { rec.stop() } catch (_) {}
-    }
-  }, 10000)
-
+  const force = setTimeout(() => { if (_asrListening && !dispatched) try { rec.stop() } catch (_) {} }, 10000)
   rec.onresult = (e) => {
     let interim = ''
     for (let i = e.resultIndex; i < e.results.length; i++) {
       const r = e.results[i]
-      if (r.isFinal) {
-        const seg = r[0].transcript || ''
-        finalText += seg
-        console.log('[ASR] 🎙️ Final段:', JSON.stringify(seg), '（累积:', JSON.stringify(finalText) + '）')
-      } else {
-        interim += r[0].transcript
-      }
+      if (r.isFinal) finalText += r[0].transcript || ''
+      else interim += r[0].transcript
     }
-    const live = finalText + interim
-    onPartial?.(live)
+    onPartial?.(finalText + interim)
   }
-
   rec.onerror = (e) => {
-    _asrListening = false
-    _recognitionInstance = null
-    console.log('[ASR] ⚠️ onerror:', e.error)
-    if (e.error === 'network') {
-      const hint = '⚠️ 语音识别网络不通：Chrome/Edge 的语音识别依赖 Google 云端服务，国内网络无法直连。请开启代理/VPN 后重试，或改用手动输入命令模式。'
-      console.error(hint)
-      onStatus?.('⚠️ 语音识别网络不通，请用手动输入命令')
+    console.warn('[ASR Native] ❌ error:', e.error)
+    _asrListening = false; _recognitionInstance = null
+    clearTimeout(force)
+
+    onError?.(e.error)
+    // 🔁 原生不work → 切 FunASR 离线后端（如果可用）
+    if (fallbackToBackend && hasMediaRecorder() && e.error !== 'no-speech' && e.error !== 'aborted') {
+      console.warn('[ASR Native] 🔁 切 MediaRecorder + FunASR 离线后端…')
+      onStatus?.('⚠️ 原生识别不可用，切离线识别…')
+      setTimeout(() => _startBackend(opts), 400)
       return
     }
+    // 最后兜底
     if (e.error !== 'no-speech' && e.error !== 'aborted') {
-      onStatus?.(`⚠️ 识别出错：${e.error}`)
+      _tryFallbackToText(opts, `⚠️ 语音识别出错（${e.error}），请改为文字输入`)
     }
   }
-
-  /** onend：不管是手动停、安静自动停、还是超时停，都在这里统一抛 */
   rec.onend = () => {
-    clearTimeout(forceStopTimer)
-    console.log('[ASR] 📍 onend, 手动停?', _manuallyStopped, 'finalText=', JSON.stringify(finalText))
-    _asrListening = false
-    _recognitionInstance = null
-    onStatus?.('')
-
-    if (hasDispatched) return
+    clearTimeout(force)
+    _asrListening = false; _recognitionInstance = null; onStatus?.('')
+    if (dispatched) return
     const text = finalText.trim()
-    if (!text) {
-      console.log('[ASR] ⚠️ onend 但没有累积到任何文本')
-      return
-    }
-    hasDispatched = true
-    console.log('[ASR] 📤 ✅ 最终抛送:', JSON.stringify(text), _manuallyStopped ? '（手动停止）' : '（自动停止）')
+    if (!text) return
+    dispatched = true
+    console.log('[ASR Native] ✅ 识别成功:', text)
     onFinal?.(text)
-    const matched = matchCommand(text)
-    if (matched) onMatched?.(matched, text)
   }
-
   try { rec.start() } catch (err) {
+    console.warn('[ASR Native] start() 抛异常:', err.message)
     _asrListening = false
+    if (fallbackToBackend && hasMediaRecorder()) {
+      console.log('[ASR] 🔁 切 MediaRecorder + FunASR 离线后端…')
+      return _startBackend(opts)
+    }
+    _tryFallbackToText(opts, '⚠️ 语音启动失败，请改为文字输入')
     return { ok: false, reason: err.message }
   }
   return { ok: true }
 }
 
 export function stopListen() {
-  if (_recognitionInstance) {
-    _recognitionInstance._manuallyStopped = true  // 🆕 标记为手动停止
-    try { _recognitionInstance.stop() } catch (_) {}
+  if (_mr?.state === 'recording') {
+    _mr.stop()
+    // ⭐ 不能同步调 _cleanup()！会立刻清 _chunks，而 MediaRecorder.onstop 还没触发
+    // _finalizeBackend 里会调 _cleanup()，让它来收尾
+    return
   }
+  // MediaRecorder 不在录（可能没启动或已经停了），直接清理
+  _cleanup()
+  if (_recognitionInstance) { try { _recognitionInstance.stop() } catch (_) {}; _recognitionInstance = null }
   _asrListening = false
-  _recognitionInstance = null
 }
 
 export function isListening() { return _asrListening }
 
-/** 根据原始文本匹配指令 */
-export function matchCommand(text) {
-  if (!text) return null
-  for (const rule of COMMAND_RULES) {
-    if (rule.re.test(text)) return rule.action
-  }
-  return null
+/** 根据原始文本匹配指令（已废弃，保留空壳避免外部 import 报错） */
+// 🔴 旧兼容层已删除，新路径走 parseIntents
+
+// ========== 🆕 统一 Fallback + 文本输入入口 ==========
+
+/** 所有语音通道都挂时：打警告 + 提示文字 + 唤起文本输入 */
+function _tryFallbackToText({ onStatus, onError, onFallbackToText }, statusMsg) {
+  console.warn('[ASR] 🔴 所有语音通道不可用，唤起文本输入')
+  onStatus?.(statusMsg)
+  onFallbackToText?.()
 }
 
-/** 指令 → 人类可读反馈文本（给 TTS 播报用） */
-export function commandFeedback(action) {
-  return ({
-    'layer:metro:on':  '好的，已打开地铁图层',
-    'layer:metro:off': '好的，已关闭地铁图层',
-    'layer:poi:on':    '好的，已打开景点图层',
-    'layer:poi:off':   '好的，已关闭景点图层',
-    'layer:all:off':   '好的，所有图层已关闭',
-    'route:clear':     '好的，路线已清除',
-    'map:reset':       '好的，地图已复位到成都',
-  })[action] || '抱歉，我没听清楚'
+/**
+ * 公开方法：文本输入框走 onFinal → parseIntents → handleIntent 统一链路
+ * App.vue 的文本输入 submit 时调这个即可
+ * @param {string} text 用户输入的文字
+ * @param {Object} opts 同 startListen 的 opts（onFinal 必传）
+ */
+export function submitTextCommand(text, { onFinal, onStatus } = {}) {
+  const trimmed = (text || '').trim()
+  if (!trimmed) return
+  console.log('[ASR] 📝 文本输入通道:', JSON.stringify(trimmed))
+  onStatus?.('')
+  onFinal?.(trimmed)
 }

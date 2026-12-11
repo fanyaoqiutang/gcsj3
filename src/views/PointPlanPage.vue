@@ -205,20 +205,56 @@
 </template>
 
 <script setup>
-import { ref, watch, computed, onMounted } from 'vue'
+import { ref, watch, computed, onMounted, onUnmounted } from 'vue'
 import MapContainer from '@/components/MapContainer.vue'
 import PoiPopupCard from '@/components/PoiPopupCard.vue'
 import RouteSummary from '@/components/RouteSummary.vue'
 import { useGlobalStore } from '@/store'
 import { routeApi } from '@/api/route'
 import { wgs84ToWebMerc } from '@/utils'
-import { fetchScenicPois } from '@/api/scenicPois'
 import { speak, stopSpeak } from '@/utils/speech'
-// 🆕 切换出行方式 / 封闭道路 → 自动重规划，保证左右同步
+import { searchPois } from '@/utils/intentParser'
 
-// 🎯 GeoServer WFS 拉取的景点候选（失败自动降级 mockPois）
-const allPois = ref([])
-onMounted(async () => { allPois.value = await fetchScenicPois() })
+const store = useGlobalStore()
+const mapRef = ref(null)
+// ✅ 不再单独拉 POI —— App.vue 启动时 _initNlu() 已 fetchScenicPois → store.globalPois + initIntentParser
+// searchPois 内部用 intentParser._poiList（同一数据源）
+
+// ========== 页面初始化 ==========
+onMounted(async () => {
+  // 🔴 默认 click-poi：点地图 POI → 弹窗 → 🔊 朗读可见
+  mapRef.value?.setClickMode?.('click-poi')
+  // ✅ 不再自己拉 POI —— store.globalPois 和 intentParser._poiList 已同步（App.vue _initNlu 完成）
+
+  // ========== 🔴 语音触发消费 ==========
+  const autoPlan = store.consumeVoiceAutoPlan?.()
+  console.log('[PointPlan] 🎙️ 语音标记 autoPlan=', autoPlan,
+              'hasBoth=', store.hasBothEndpoints())
+
+  if (autoPlan === 'point' && store.hasBothEndpoints()) {
+    setTimeout(() => {
+      console.log('[PointPlan] 🚀 语音触发自动规划 handlePlan()')
+      handlePlan()
+    }, 600)
+  }
+})
+
+// 🔴 全局事件：App.vue 已在 point-plan 页时触发
+function _onAutoPlanPoint() {
+  if (store.hasBothEndpoints()) handlePlan()
+}
+window.addEventListener('intent:auto-plan-point', _onAutoPlanPoint)
+
+// 🆕 语音「清除路线」→ 完全复用 doClearAll()，和页面 🗑️ 清空按钮行为 100% 一致
+function _onClearRoute() {
+  doClearAll()
+}
+window.addEventListener('intent:clear-route', _onClearRoute)
+
+onUnmounted(() => {
+  window.removeEventListener('intent:auto-plan-point', _onAutoPlanPoint)
+  window.removeEventListener('intent:clear-route', _onClearRoute)
+})
 
 // 🔍 起终点搜索状态
 const kwStart = ref('')
@@ -352,8 +388,6 @@ function onBlurField() {
   setTimeout(() => activeField.value = '', 150)  // 让 mousedown.prevent 有机会执行
 }
 
-const store = useGlobalStore()
-const mapRef = ref(null)
 const travelMode = ref('walk')
 const blockedSel = ref('')
 const rightTab = ref('list')
@@ -364,12 +398,6 @@ const schemeList = ref([])
 watch(travelMode,     () => { if (store.selectedStart && store.selectedEnd) handlePlan() })
 watch(blockedSel,     () => { if (store.selectedStart && store.selectedEnd) handlePlan() })
 
-
-// ========== 页面初始化 ==========
-onMounted(() => {
-  // 🔴 默认 click-poi：点地图 POI → 弹窗 → 🔊 朗读可见
-  mapRef.value?.setClickMode?.('click-poi')
-})
 
 // 🔴 watch store.isSelectPointMode → 用户手动切选点模式
 watch(() => store.isSelectPointMode, (on) => {
@@ -453,6 +481,13 @@ watch(schemeList, list => {
     // 正常：先清空旧路线，再逐条渲染
     if (!store.currentSchemeId) store.setCurrentScheme(list[0].schemeId)
     mapRef.value?.clearAll?.()
+    // 🔴 clearAll 会清掉 start/end marker，这里重画回来
+    if (store.selectedStart) {
+      mapRef.value?.setEndpointMarker?.('start', store.selectedStart.lon, store.selectedStart.lat, store.selectedStart.name || '起点')
+    }
+    if (store.selectedEnd) {
+      mapRef.value?.setEndpointMarker?.('end', store.selectedEnd.lon, store.selectedEnd.lat, store.selectedEnd.name || '终点')
+    }
     list.forEach(scheme => {
       const gj = scheme.routeGeoJson
       if (!gj?.features?.[0]?.geometry?.coordinates) return

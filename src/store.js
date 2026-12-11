@@ -36,6 +36,10 @@ export const useGlobalStore = defineStore('global', () => {
   // ---------- 多景点列表 ----------
   const multiPoiList = ref([])      // [{ id, name, lon, lat, stayMinutes }, ...]
 
+  // ---------- 🔴 全局真实 POI 库（App.vue _initNlu 时从 Flask 拉取，单例缓存） ----------
+  const globalPois = ref([])        // [{ id, name, lon, lat, stayDuration, description, ... }]
+  const setGlobalPois = list => { globalPois.value = Array.isArray(list) ? list : [] }
+
   // ---------- 动态路网仿真 ----------
   const blockedSegmentId = ref(null) // 当前选中的封闭道路ID
   const blockedSegments  = ref(mockBlockedSegments) // 可选封闭路段字典
@@ -66,6 +70,14 @@ export const useGlobalStore = defineStore('global', () => {
 
   // ---------- 多景点页右侧 Tab（临时状态，刷新清空） ----------
   const multiRightTab = ref('timeline') // 'list' | 'timeline' | 'journal'
+
+  // ---------- 🔴 语音触发标记（App.vue handleIntent 设置，目标页消费后清空） ----------
+  const voiceAutoPlan = ref(null)              // null | 'point' | 'multi'
+  const voiceMultiPoiOrdered = ref(false)      // "先A再B" → 目标页 sortMode='manual'
+
+  // 消费标记（一次性：读一次就清空）
+  const consumeVoiceAutoPlan = () => { const v = voiceAutoPlan.value; voiceAutoPlan.value = null; return v }
+  const consumeVoiceOrdered  = () => { const v = voiceMultiPoiOrdered.value; voiceMultiPoiOrdered.value = false; return v }
 
   // ---------- 持久化 watch ----------
   watch(isDebugMode,       v => localStorage.setItem(LS_KEYS.DEBUG,  JSON.stringify(v)))
@@ -127,14 +139,17 @@ export const useGlobalStore = defineStore('global', () => {
     isDebugMode, isSelectPointMode,
     selectedStart, selectedEnd,
     multiPoiList,
+    globalPois, setGlobalPois,
     blockedSegmentId, blockedSegments,
     currentSchemeId, currentHomeTab, favPoiIds, poiFilterCategory, hoverPoiId, multiRightTab,
+    voiceAutoPlan, voiceMultiPoiOrdered,
     toggleDebug, toggleSelectPoint,
     setSelectedStart, setSelectedEnd, clearEndpoints,
     addMultiPoi, removeMultiPoi, updateMultiPoiStay, clearMultiPoi,
     setBlockedSegment, clearBlockedSegment, getBlockedSegment,
     setCurrentScheme, clearCurrentScheme, setCurrentHomeTab,
     toggleFavPoi, isFavPoi, setPoiFilter, setHoverPoi, setMultiRightTab,
+    consumeVoiceAutoPlan, consumeVoiceOrdered,
     shouldPickEndpoint, hasBothEndpoints, getMultiPoiCoords
   }
 })

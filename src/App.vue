@@ -36,9 +36,11 @@
 
     <!-- ========== 路由出口 ========== -->
     <main class="page-container">
-      <router-view v-slot="{ Component }">
+      <router-view v-slot="{ Component, route }">
         <transition name="fade" mode="out-in">
-          <component :is="Component" />
+          <keep-alive :include="['HomePage', 'PointPlanPage', 'MultiSpotPlanPage']">
+            <component :is="Component" :key="route.path" />
+          </keep-alive>
         </transition>
       </router-view>
     </main>
@@ -178,9 +180,9 @@ import { ref, reactive, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useGlobalStore } from '@/store'
 import { useRouter, useRoute } from 'vue-router'
 import { routerProgress as progress } from '@/router'
-import { hasASR, hasTTS, startListen, stopListen, stopSpeak, speak, getTtsSettings, saveTtsSettings, listVoices } from '@/utils/speech'
+import { hasASR, hasTTS, startListen, stopListen, stopSpeak, speak, getTtsSettings, saveTtsSettings, listVoices, submitTextCommand } from '@/utils/speech'
 import { parseIntents, initIntentParser } from '@/utils/intentParser'
-import { mockPois } from '@/data/mockPois'
+import { fetchScenicPois } from '@/api/scenicPois'
 import pandaImg from '@/小熊猫.png'
 
 const store = useGlobalStore()
@@ -379,11 +381,25 @@ function toggleListen() {
       stopListen()
       asrActive.value = false
     },
-    onMatched: (action) => { handleCommand(action) }, // 兼容旧匹配，确认不需要时删除
     onStatus: (msg) => {
       console.log('[ASR] 📡 onStatus:', msg)
       if (msg?.includes('网络')) asrUnavailable.value = true
       if (!msg) asrLive.value = ''
+    },
+    onError: (err) => {
+      // network error 时 Chrome 不会触发 onend，靠这里清状态
+      console.log('[ASR] 💥 onError:', err)
+      stopListen()
+      asrActive.value = false
+      asrLive.value = ''
+    },
+    // 🆕 所有语音通道都挂时：标记不可用 + 确保面板打开让用户看到文本输入框
+    onFallbackToText: () => {
+      console.warn('[ASR] 🎯 已 fallback 到文本输入')
+      asrUnavailable.value = true
+      panelOpen.value = true   // 确保面板展开（没开的话自动开）
+      asrActive.value = false
+      asrLive.value = ''
     }
   })
   console.log('[ASR] 📣 startListen 返回:', r)
@@ -398,6 +414,7 @@ function toggleListen() {
 
 // 指令分发
 const MAP_LAYER = {
+  walkRoad: 'gs-walk-road',        // 🆕 步行路网
   subwayLine: 'gs-subway-line',
   subwayStation: 'gs-subway-station',
   scenicPoint: 'gs-scenic-point',
@@ -407,15 +424,16 @@ const MAP_LAYER = {
 function tryManualCommand() {
   const t = manualCmd.value.trim()
   if (!t) return false
-  console.log('[手动命令] 📥', t)
-  const intents = parseIntents(t)
-  if (intents.length > 0) {
-    intents.forEach(i => handleIntent(i))
-    manualCmd.value = ''
-    return true
-  }
-  feedbackSpeak('抱歉没听懂，试试：打开地铁、从宽窄到锦里')
-  return false
+  // 统一走 submitTextCommand → onFinal → parseIntents → handleIntent
+  submitTextCommand(t, {
+    onFinal: (text) => {
+      const intents = parseIntents(text)
+      if (intents.length === 0) feedbackSpeak('抱歉没听懂，试试：打开地铁、从宽窄到锦里')
+      else intents.forEach(i => handleIntent(i))
+      manualCmd.value = ''
+    },
+  })
+  return true
 }
 function onManualCmdKey(e) { if (e.key === 'Enter') tryManualCommand() }
 
@@ -430,15 +448,48 @@ function handleIntent(r) {
     case 'layer-control': {
       if (!bridge) return warn('地图未加载')
       const all = slots.target === 'all'
+
+      // 1️⃣ 地铁线路（含站点）
       if (slots.target === 'metro' || all) {
         bridge.setLayerVisible(MAP_LAYER.subwayLine, slots.action === 'on')
         bridge.setLayerVisible(MAP_LAYER.subwayStation, slots.action === 'on')
       }
+      // 2️⃣ 独立地铁站点
+      if (slots.target === 'metro-station' || all) {
+        bridge.setLayerVisible(MAP_LAYER.subwayStation, slots.action === 'on')
+      }
+      // 3️⃣ 景点 POI
       if (slots.target === 'poi' || all) {
         bridge.setLayerVisible(MAP_LAYER.scenicPoint, slots.action === 'on')
         bridge.setLayerVisible(MAP_LAYER.poiMarker, slots.action === 'on')
       }
-      feedbackSpeak(`好的，${slots.action === 'on' ? '打开' : '关闭'}${all ? '所有图层' : slots.target === 'metro' ? '地铁' : '景点'}`)
+      // 4️⃣ 步行路网
+      if (slots.target === 'walk' || all) {
+        console.log('[layer-control] walk → setLayerVisible', MAP_LAYER.walkRoad, slots.action)
+        bridge.setLayerVisible(MAP_LAYER.walkRoad, slots.action === 'on')
+      }
+      // 5️⃣ POI 交互层（弹窗/点击响应）
+      if (slots.target === 'poi-interact' || all) {
+        bridge.setLayerVisible('poiInteractionLayer', slots.action === 'on')
+      }
+
+      const targetLabel = {
+        metro: '地铁线路',
+        'metro-station': '地铁站点',
+        poi: '景点点位',
+        walk: '步行路网',
+        'poi-interact': 'POI交互层',
+      }[slots.target] || slots.target
+      feedbackSpeak(`好的，${slots.action === 'on' ? '打开' : '关闭'}${all ? '所有图层' : targetLabel}`)
+      break
+    }
+    case 'clear-route': {
+      // 🆕 独立意图：只清路线，不清视野/POI/图层
+      if (!bridge) return warn('地图未加载')
+      bridge.clearRouteAndMarkers()
+      // 🆕 同步清空右侧路线规划面板（dispatch 事件让子页面响应）
+      window.dispatchEvent(new CustomEvent('intent:clear-route'))
+      feedbackSpeak('好的，路线已清除')
       break
     }
     case 'map-control': {
@@ -446,10 +497,6 @@ function handleIntent(r) {
       if (slots.action === 'reset') {
         bridge.resetView()
         feedbackSpeak('好的，地图已复位')
-      }
-      if (slots.action === 'clear-route') {
-        bridge.clearRouteAndMarkers()
-        feedbackSpeak('好的，路线已清除')
       }
       break
     }
@@ -466,30 +513,42 @@ function handleIntent(r) {
       break
     }
     case 'plan-route': {
-      store.setSelectedStart(slots.start)
-      store.setSelectedEnd(slots.end)
-      console.log('[意图处理] 📍 起终点:', slots.start.name, '→', slots.end.name)
+      // ⭐ 统一走多点规划：起终点就是 2 个按顺序的 POI
+      store.clearMultiPoi()
+      store.addMultiPoi(slots.start)
+      store.addMultiPoi(slots.end)
+      store.voiceAutoPlan = 'multi'
+      store.voiceMultiPoiOrdered = true  // "从A到B" 本身就是有顺序的
+      const names = `${slots.start.name}→${slots.end.name}`
+      console.log('[意图处理] 🧭 从A到B → 统一多点规划:', names)
       if (bridge) {
         bridge.setEndpointMarker('start', slots.start.lon, slots.start.lat)
         bridge.setEndpointMarker('end', slots.end.lon, slots.end.lat)
         bridge.fitToEndpoints(slots.start, slots.end)
       }
-      if (route.path !== '/point-plan') {
-        console.log('[意图处理] 🧭 路由跳转 /point-plan')
-        setTimeout(() => router.push({ path: '/point-plan' }), 800)
+      if (route.path !== '/multi-spot-plan') {
+        console.log('[意图处理] 🧭 路由跳转 /multi-spot-plan')
+        setTimeout(() => router.push({ path: '/multi-spot-plan' }), 300)
+      } else {
+        window.dispatchEvent(new CustomEvent('intent:auto-plan-multi'))
       }
-      feedbackSpeak(`好的，起点${slots.start.name}，终点${slots.end.name}`)
+      feedbackSpeak(`好的，从${slots.start.name}到${slots.end.name}，已为您规划路线`)
       break
     }
     case 'multi-poi': {
       store.clearMultiPoi()
       slots.pois.forEach(p => store.addMultiPoi(p))
+      store.voiceAutoPlan = 'multi'   // 🔴 目标页消费后自动规划
+      store.voiceMultiPoiOrdered = !!slots.ordered  // 🔴 按顺序意图 → sortMode='manual'
       const names = slots.pois.map(p => p.name).join('、')
       console.log('[意图处理] 🎯 多景点:', names, slots.ordered ? '（按顺序）' : '')
       if (bridge) bridge.fitToPoiList(slots.pois)
       if (route.path !== '/multi-spot-plan') {
         console.log('[意图处理] 🧭 路由跳转 /multi-spot-plan')
-        setTimeout(() => router.push({ path: '/multi-spot-plan' }), 800)
+        setTimeout(() => router.push({ path: '/multi-spot-plan' }), 300)
+      } else {
+        console.log('[意图处理] 📢 已在 multi-spot-plan 页，dispatch 事件自动规划')
+        window.dispatchEvent(new CustomEvent('intent:auto-plan-multi'))
       }
       feedbackSpeak(`好的，已添加 ${slots.pois.length} 个景点：${names}${slots.ordered ? '，已按顺序排列' : ''}`)
       break
@@ -499,49 +558,23 @@ function handleIntent(r) {
   }
 }
 
-// 旧兼容分支，确认不需要可以删除整个函数
-function handleCommand(action) {
-  console.log('[兼容指令] action=', action)
-  const bridge = window.__mapBridge
-  if (!bridge) return
-  if (action === 'layer:metro:on') {
-    bridge.setLayerVisible(MAP_LAYER.subwayLine, true)
-    bridge.setLayerVisible(MAP_LAYER.subwayStation, true)
-    feedbackSpeak('好的，地铁已打开')
-  }
-  if (action === 'layer:metro:off') {
-    bridge.setLayerVisible(MAP_LAYER.subwayLine, false)
-    bridge.setLayerVisible(MAP_LAYER.subwayStation, false)
-    feedbackSpeak('好的，地铁已关闭')
-  }
-  if (action === 'layer:poi:on') {
-    bridge.setLayerVisible(MAP_LAYER.scenicPoint, true)
-    bridge.setLayerVisible(MAP_LAYER.poiMarker, true)
-    feedbackSpeak('好的，景点已打开')
-  }
-  if (action === 'layer:poi:off') {
-    bridge.setLayerVisible(MAP_LAYER.scenicPoint, false)
-    bridge.setLayerVisible(MAP_LAYER.poiMarker, false)
-    feedbackSpeak('好的，景点已关闭')
-  }
-  if (action === 'layer:all:off') {
-    Object.values(MAP_LAYER).forEach(id => bridge.setLayerVisible(id, false))
-    feedbackSpeak('好的，所有图层已关闭')
-  }
-  if (action === 'route:clear') {
-    bridge.clearRouteAndMarkers()
-    feedbackSpeak('好的，路线已清除')
-  }
-  if (action === 'map:reset') {
-    bridge.resetView()
-    feedbackSpeak('好的，地图已复位')
+// 🔴 启动时先拉真实 POI，再初始化 intentParser（保证 id/name 和地图一致）
+async function _initNlu() {
+  try {
+    const realPois = await fetchScenicPois()
+    initIntentParser(realPois)
+    console.log('[NLU] ✅ intentParser 初始化完成（真实数据），POI 数量:', realPois.length,
+      '示例:', realPois.slice(0, 3).map(p => `{id:${p.id},name:${p.name}}`))
+    // 存入全局 store，其他组件也可以用
+    if (store) store.globalPois = realPois
+  } catch (e) {
+    console.error('[NLU] ❌ fetchScenicPois 失败:', e)
   }
 }
 
 onMounted(() => {
   window.__mapBridge = window.__mapBridge || {}
-  initIntentParser(mockPois)
-  console.log('[NLU] ✅ intentParser 初始化完成，POI 数量:', mockPois.length)
+  _initNlu()  // 异步，不阻塞 UI
   window.addEventListener('keydown', onKey)
 })
 onUnmounted(() => {
@@ -557,6 +590,8 @@ function onKey(e) {
       asrActive.value = false
       asrLive.value = ''
     }
+    // 🆕 ESC 也关面板，否则面板开着话筒被 locked 拖不动
+    if (panelOpen.value) closePanel()
     if (store.isSelectPointMode) store.toggleSelectPoint()
   }
 }

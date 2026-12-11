@@ -18,14 +18,22 @@ def recommend_by_duration():
       "candidatePoiIds":  [1, 2, ...]   // 可选，候选 POI gid 列表
     }
     返回: { schemeList: [ {...} ] }
-      每个 scheme 额外包含 includedPois / excludedPois / totalStayMin / budgetUsedPercent
-    """
-    from back.services.duration_recommend import recommend_by_duration as _recommend
 
+    🆕 duration_recommend 模块可选：不存在时返回 501 让前端走本地贪心
+    """
+    import importlib
     data = request.get_json(silent=True) or {}
     max_min = data.get('maxDurationMin')
     if not max_min or not isinstance(max_min, (int, float)) or max_min <= 0:
         return jsonify({"error": "maxDurationMin 必填且 > 0"}), 400
+
+    try:
+        mod = importlib.import_module('back.services.duration_recommend')
+        _recommend = getattr(mod, 'recommend_by_duration', None)
+        if not _recommend:
+            raise ImportError('recommend_by_duration 函数不存在')
+    except (ImportError, ModuleNotFoundError):
+        return jsonify({"error": "时长推荐模块未就绪，请使用手动规划模式", "moduleMissing": True}), 501
 
     origin = data.get('origin')
     mode = data.get('mode', 'walk')
@@ -150,12 +158,55 @@ def multi_poi():
         return jsonify({"error": "poiCoords 至少需要 2 个坐标"}), 400
 
     import traceback
+
+    # 🔴 封闭路段对比：同时计算「原始」和「封闭后」两套方案
+    # 类似单点规划 /plan 接口的做法，让前端能清晰对比
     try:
-        result = plan_multi_poi_route(
-            current_app.graph_builder, coords, mode=mode,
-            preserved_order=preserved, blocked_segment_id=blocked,
-            poi_names=poi_names,
-        )
+        if blocked:
+            # 先算不封闭的原始方案
+            normal_result = plan_multi_poi_route(
+                current_app.graph_builder, coords, mode=mode,
+                preserved_order=preserved, blocked_segment_id=None,
+                poi_names=poi_names,
+            )
+            # 再算封闭后的绕行方案
+            blocked_result = plan_multi_poi_route(
+                current_app.graph_builder, coords, mode=mode,
+                preserved_order=preserved, blocked_segment_id=blocked,
+                poi_names=poi_names,
+            )
+
+            if normal_result is None and blocked_result is None:
+                return jsonify({"error": "多景点规划失败（可能部分点位无连通路径）"}), 404
+
+            # 🔴 判断封闭路段是否真的影响了路径
+            is_affected = True
+            if normal_result and blocked_result:
+                n_total = normal_result['schemeList'][0].get('total_distance_m', 0)
+                b_total = blocked_result['schemeList'][0].get('total_distance_m', 0)
+                if n_total > 0 and abs(n_total - b_total) / n_total < 0.01:  # 差异 < 1%
+                    is_affected = False
+
+            # 🔴 合并两个方案列表，打标签
+            combined = []
+            if normal_result:
+                for s in normal_result['schemeList']:
+                    s['isBlocked'] = False
+                    s['schemeName'] = s.get('schemeName', '推荐路线') + '（原始）'
+                    combined.append(s)
+            if blocked_result:
+                for s in blocked_result['schemeList']:
+                    s['isBlocked'] = True
+                    s['schemeName'] = '🚧 ' + s.get('schemeName', '绕行路线') + '（已封闭）'
+                    combined.append(s)
+
+            result = {"schemeList": combined, "blockedComparison": {"isAffected": is_affected, "blockedSegmentId": blocked}}
+        else:
+            result = plan_multi_poi_route(
+                current_app.graph_builder, coords, mode=mode,
+                preserved_order=preserved, blocked_segment_id=None,
+                poi_names=poi_names,
+            )
     except Exception as exc:
         tb = traceback.format_exc()
         print(f'\n🔴 [multi-poi] 后端崩溃！traceback:\n{tb}')
@@ -169,7 +220,8 @@ def multi_poi():
     # 🆕 调试日志：打印每个 scheme 的 visit_order
     for s in result.get('schemeList', []):
         vo = s.get('visit_order', [])
-        print(f'[multi-poi] scheme={s.get("schemeName")} mode={s.get("routeMode")} algo={s.get("tsp_algorithm")} visit_order={vo} score={s.get("score")}')
+        bl = '🚧' if s.get('isBlocked') else ''
+        print(f'[multi-poi] {bl} scheme={s.get("schemeName")} mode={s.get("routeMode")} algo={s.get("tsp_algorithm")} visit_order={vo} score={s.get("score")}')
     print(f'[multi-poi] 输入 {len(coords)} 个坐标 → {len(result["schemeList"])} 个方案')
 
     return jsonify(result)
@@ -226,7 +278,9 @@ def blocked_segments():
                     # ===== 2️⃣ 精选 5 条典型主干道（按景点 POI 密度覆盖）=====
                     # 不再 ORDER BY length_m DESC，而是按「周边 POI 数量」降序
                     cur.execute("""
-                        SELECT we.gid, we.road_name, we.length_m, we.geojson
+                        SELECT we.gid, we.road_name,
+                               ST_Length(ST_Transform(we.geom, 4326)::geography) AS length_m,
+                               ST_AsGeoJSON(ST_Transform(we.geom, 4326)) AS geojson
                         FROM walk_edge we
                         JOIN (
                             SELECT gid,
@@ -239,7 +293,8 @@ def blocked_segments():
                             WHERE blocked IS DISTINCT FROM TRUE
                         ) sub ON sub.gid = we.gid
                         WHERE sub.poi_count >= 1
-                        ORDER BY sub.poi_count DESC, we.length_m DESC
+                        ORDER BY sub.poi_count DESC,
+                                 ST_Length(ST_Transform(we.geom, 4326)::geography) DESC
                         LIMIT 5
                     """)
                     for r in cur.fetchall():
@@ -343,12 +398,20 @@ def blocked_segments():
             test_items.append((lm, eid, mode, u, v, attrs))
     test_items.sort(key=lambda x: -x[0])  # 长度降序
     for lm, eid, mode, u, v, attrs in test_items[:8]:
+        # 🆕 从内存图节点生成 geojson 坐标串，让前端能在地图上画出红色虚线
+        lon_u, lat_u = g.nodes[u].get('lon', 0), g.nodes[u].get('lat', 0)
+        lon_v, lat_v = g.nodes[v].get('lon', 0), g.nodes[v].get('lat', 0)
+        geojson_obj = {
+            "type": "LineString",
+            "coordinates": [[lon_u, lat_u], [lon_v, lat_v]]
+        }
         result.append({
             "segmentId": eid,
             "name":      _readable_edge_name(u, v, attrs),
             "mode":      mode,
             "length_m":  round(lm, 1),
             "hint":      "🛠️ 模拟施工/管制封路",
+            "geojson":   geojson_obj,  # 🆕 降级模式也返回坐标
         })
     # 地铁代表线
     for u, v, attrs in g.edges(data=True):

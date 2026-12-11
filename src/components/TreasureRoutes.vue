@@ -115,6 +115,7 @@
 import { ref, computed, nextTick, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useGlobalStore } from '@/store'
+import { fetchScenicPois } from '@/api/scenicPois'
 import { mockTreasureRoutes } from '@/data/mockTreasureRoutes'
 import { haversineKm } from '@/utils'
 
@@ -242,14 +243,29 @@ async function onImportRoute(route) {
 
   try {
     importingId.value = route.id
+
+    // 🆕 先加载真实景点库，按 name 匹配找到真实 POI id
+    // 确保导入后多景点规划页面的勾选框能正确同步
+    const realPois = await fetchScenicPois()
+    // 构建 name → realPoi 的映射（用 name 模糊匹配，兼容前后空白）
+    const nameMap = new Map()
+    realPois.forEach(rp => {
+      const key = (rp.name || '').trim()
+      if (key) nameMap.set(key, rp)
+    })
+
     store.clearMultiPoi()
     validPois.forEach(p => {
+      const trimmedName = (p.name || '').trim()
+      const matched = nameMap.get(trimmedName)
+      // 优先用真实 POI 的 id（保证勾选框同步），找不到再 fallback 到 mock id
+      const poiId = matched?.id || p.id || `tr_${route.id}_${Math.random().toString(36).slice(2, 7)}`
       store.addMultiPoi({
-        id: p.id || `tr_${route.id}_${Math.random().toString(36).slice(2, 7)}`,
-        name: p.name,
-        lon: p.lon,
-        lat: p.lat,
-        stayMinutes: p.stayDuration || 30
+        id: poiId,
+        name: matched?.name || p.name,
+        lon: matched?.lon ?? p.lon,
+        lat: matched?.lat ?? p.lat,
+        stayMinutes: matched?.stayDuration ?? p.stayDuration ?? 30
       })
     })
 

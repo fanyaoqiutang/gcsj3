@@ -25,7 +25,7 @@ def _resolve_node_names(graph, path_node_ids):
 
     if metro_gids:
         try:
-            from back.db.connection import get_connection
+            from back.db.connection import get_connection, fix_garbled_string
             conn = get_connection()
             try:
                 with conn.cursor() as cur:
@@ -35,11 +35,25 @@ def _resolve_node_names(graph, path_node_ids):
                     )
                     for row in cur.fetchall():
                         node_id = f"metro_{row['gid']}"
-                        names[node_id] = row['name']
+                        # 🆕 用 fix_garbled_string 兜底修复可能的 GBK 乱码
+                        raw_name = row['name'] or ''
+                        names[node_id] = fix_garbled_string(raw_name) or raw_name or node_id
             finally:
                 conn.close()
         except Exception:
             pass  # PostGIS 不可用时静默跳过
+
+    # 🆕 walk 节点：如果 node_id 是纯数字（如 '123'），尝试生成可读描述
+    # graph_builder 的 walk 节点通常用 node_from/node_to（数据库数字）
+    # 这里用经纬度做 fallback 描述，避免前端显示一堆数字 ID
+    for nid in path_node_ids:
+        if nid in names:
+            continue  # 已有 metro 站名
+        # 如果 node_id 只是纯数字（数据库原始 ID），给个友好描述
+        if nid.isdigit() or (nid.startswith('node_') and nid[5:].isdigit()):
+            lon = graph.graph.nodes.get(nid, {}).get('lon', 0)
+            lat = graph.graph.nodes.get(nid, {}).get('lat', 0)
+            names[nid] = f"附近路段({lon:.3f},{lat:.3f})" if lon and lat else f"路段节点{nid}"
 
     return names
 

@@ -8,6 +8,7 @@ from back.routes.route import route_bp
 from back.routes.poi import poi_bp
 from back.routes.recommend import recommend_bp
 from back.routes.llm import llm_bp
+from back.routes.asr import asr_bp
 
 logging.basicConfig(
     level=logging.INFO,
@@ -32,6 +33,7 @@ def create_app():
     app.register_blueprint(poi_bp,        url_prefix='/api/poi')
     app.register_blueprint(recommend_bp,  url_prefix='/api/recommend')
     app.register_blueprint(llm_bp,        url_prefix='/api/llm')
+    app.register_blueprint(asr_bp,        url_prefix='/api/asr')
 
     # 健康检查接口
     @app.route('/api/health')

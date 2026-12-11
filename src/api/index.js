@@ -21,7 +21,6 @@ export const http = axios.create({
 })
 
 // ---------- 导出所有业务 API ----------
-export { guideApi } from './guide'
 export { routeApi } from './route'
 export { llmApi } from './llm'
 // 后续继续加：

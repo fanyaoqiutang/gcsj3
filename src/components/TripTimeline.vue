@@ -27,6 +27,7 @@
       <span>📏 {{ scheme.totalDistance }}</span>
       <span>⏱️ {{ scheme.totalTravelTime }}</span>
       <span v-if="scheme.transferCount">🔄 {{ scheme.transferCount }}次换乘</span>
+      <span v-if="scheme.hasStay" class="tt-sub">📌 含停留 {{ scheme.totalTravelTimeWithStay }}</span>
     </div>
 
     <!-- 🧭 路线漫游控件（仅当有 spotList 时显示） -->
@@ -114,7 +115,6 @@
 <script setup>
 import { computed, watch, ref, onUnmounted, nextTick } from 'vue'
 import { useGlobalStore } from '@/store'
-import { mockPois } from '@/data/mockPois'
 import { haversineKm } from '@/utils'
 
 const props = defineProps({
@@ -139,9 +139,8 @@ let _roamPathLookup = []            // [{dist: 0, lon, lat}, {dist: 50, lon, lat
 let _roamSpotDistIdx = []           // 每个 spot 在查找表里的锚点索引（匹配 spotList[i] 的最近点）
 let _roamTotalDist = 0              // 整条路线总长度(米)
 const PATH_STEP_METERS = 50         // 折线插值步长：每 50 米一个点（越密越平滑）
-const ROAM_SPEED_MPS = 35           // 🆕 演示用匀速：35 米/秒（地图动画节奏，不是真实步行）
-const STAY_MS_LONG = 1200           // 非途经点停留
-const STAY_MS_SHORT = 400            // 途经点短停留
+const ROAM_SPEED_MPS = 45           // 匀速：45 米/秒（演示节奏）
+const STAY_MS_NODE = 300             // 🆕 统一节点停留 300ms，简单路过感
 
 // 漫游进度显示文本
 const roamDisplayText = computed(() => {
@@ -153,9 +152,9 @@ const roamDisplayText = computed(() => {
   return ''
 })
 
-// 构建 POI description 查找表
+// 构建 POI description 查找表（用真实数据）
 const poiMap = computed(() => Object.fromEntries(
-  mockPois.map(p => [p.id, p.description])
+  (store.globalPois || []).map(p => [p.id, p.description])
 ))
 
 // 打卡提示：优先从 mockPois 取，起点/终点特殊处理
@@ -396,9 +395,8 @@ function _stepToNextSpot() {
     return
   }
 
-  // 停留：途经点短停，非途经点长停
-  const stayMs = cur.stayMinutes > 0 ? STAY_MS_LONG : STAY_MS_SHORT
-  scheduleNextStepOrDone(stayMs)
+  // 统一停留 300ms，简单路过感
+  scheduleNextStepOrDone(STAY_MS_NODE)
 }
 function scheduleNextStepOrDone(delay = 0) {
   _roamPauseTimer = setTimeout(() => {
@@ -431,31 +429,21 @@ function _startSegment() {
   tickRoam()
 }
 
-// rAF 节流的段内插值动画（沿真实路网折线逐帧取点，匀速）
+// rAF 节流的段内插值动画（沿真实路网折线逐帧取点，纯线性匀速）
 function tickRoam() {
   if (roamState.value !== ROAM_STATE.PLAYING || !_roamProgress) return
   const { fromDist, toDist, startTime, durationMs } = _roamProgress
-  let t = Math.min(1, (performance.now() - startTime) / durationMs)
-  // 🆕 匀速：线性插值，不再用 ease 缓动
-  // 起步前 2% 做极轻微缓入，避免画面突然启动感
-  if (t < 0.02) t = t * t / 0.0004
-  // 收尾前 2% 做极轻微缓出，平滑停止
-  else if (t > 0.98) t = 1 - (1 - t) * (1 - t) / 0.0004
+  const t = Math.min(1, (performance.now() - startTime) / durationMs)
+  // 🆕 纯线性匀速，不再做任何缓动
 
   let lon, lat
-  // 🆕 优先沿折线查找表取点；查找表为空 → fallback 直线插值
+  // 优先沿折线查找表取点
   if (_roamPathLookup.length > 1) {
     const curDist = fromDist + (toDist - fromDist) * t
     const pt = _getPointAtDist(curDist)
     if (pt) { lon = pt.lon; lat = pt.lat }
   }
   if (lon === undefined) {
-    // 🆕 fallback：直线插值（查找表为空时）
-    const list = props.scheme.spotList
-    const fromIdx = _roamSpotDistIdx.indexOf(fromDist === fromDist ? fromDist : -1)  // 用保存的 spot 索引
-    // 更简单的 fallback：直接用 fromIdx/toIdx（_roamProgress 里存）
-    // 其实 startRoam 里总会填 _roamSpotDistIdx，这里只要 _roamPathLookup 为空就说明 routeGeoJson 缺失
-    // 改一下：_roamProgress 里同时存 fromSpot/toSpot 的经纬度
     const fs = _roamProgress._fromSpot, ts = _roamProgress._toSpot
     if (fs && ts) {
       lon = fs.lon + (ts.lon - fs.lon) * t
@@ -557,6 +545,7 @@ onUnmounted(() => {
   margin-bottom:12px;
   flex-wrap:wrap;
 }
+.tt-summary .tt-sub { width:100%; color:#999; font-size:10px; }
 
 /* ========== 纵向时间轴核心 ========== */
 .tt-axis {

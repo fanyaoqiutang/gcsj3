@@ -81,7 +81,7 @@ function _fetchFlaskPois() {
         category:    getGroupOfType(r.type),
         rawType:     r.type || '',
         address:     r.address || '',
-        stayDuration: 60,
+        stayDuration: Number(r.stay_min) || 30,
         lon:         Number(r.lon),
         lat:         Number(r.lat),
         imageUrl:    r.image_url || null,
