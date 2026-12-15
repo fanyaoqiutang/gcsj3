@@ -184,6 +184,9 @@ def plan_route(graph, origin_xy, dest_xy, mode='walk', algorithm='astar',
         for u, v, attrs in removed_edges:
             g.add_edge(u, v, **attrs)
 
+    if path is None:
+        return None
+
     # 5. 组装轨迹 GeoJSON coords + 节点名
     node_names = _resolve_node_names(g, path)
     coords = [[g.nodes[n]['lon'], g.nodes[n]['lat']] for n in path]
@@ -214,8 +217,22 @@ def plan_route(graph, origin_xy, dest_xy, mode='walk', algorithm='astar',
         u, v = path[i], path[i + 1]
         edge = g[u][v]
         mode = edge.get('mode', 'walk')
-        seg_coords = [coords[i + (1 if start_snap_dist > 10 else 0)],
-                      coords[i + 1 + (1 if start_snap_dist > 10 else 0)]]
+        if mode == 'walk' and edge.get('edge_coords') and len(edge['edge_coords']) > 2:
+            ec = edge['edge_coords']
+            u_coord = coords[i + (1 if start_snap_dist > 10 else 0)]
+            v_coord = coords[i + 1 + (1 if start_snap_dist > 10 else 0)]
+            import math as _m
+            def _d(a, b): return _m.hypot(a[0]-b[0], a[1]-b[1])
+            if _d(ec[0], u_coord) > _d(ec[0], v_coord):
+                ec = ec[::-1]
+            seg_coords = list(ec)
+            if _d(seg_coords[0], u_coord) > 0.0005:
+                seg_coords.insert(0, u_coord)
+            if _d(seg_coords[-1], v_coord) > 0.0005:
+                seg_coords.append(v_coord)
+        else:
+            seg_coords = [coords[i + (1 if start_snap_dist > 10 else 0)],
+                          coords[i + 1 + (1 if start_snap_dist > 10 else 0)]]
         seg = {
             "mode": mode,
             "from": u, "to": v,

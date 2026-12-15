@@ -47,40 +47,179 @@ class GraphBuilder:
                 # 🆕 修 bug：WHERE blocked = FALSE 会跳过 blocked=NULL 的边！
                 #    NULL = FALSE 在 SQL 里结果是 NULL（非 TRUE）→ 所有 NULL 边被跳过
                 cur.execute("""
-                    SELECT gid, node_from, node_to,
+                    SELECT gid,
                            ST_Length(ST_Transform(geom, 4326)::geography) AS length_m,
-                           ST_X(ST_StartPoint(geom)) AS x1, ST_Y(ST_StartPoint(geom)) AS y1,
-                           ST_X(ST_EndPoint(geom))   AS x2, ST_Y(ST_EndPoint(geom))   AS y2
+                           ST_X(ST_StartPoint(ST_Transform(geom, 4326))) AS x1,
+                           ST_Y(ST_StartPoint(ST_Transform(geom, 4326))) AS y1,
+                           ST_X(ST_EndPoint(ST_Transform(geom, 4326)))   AS x2,
+                           ST_Y(ST_EndPoint(ST_Transform(geom, 4326)))   AS y2,
+                           ST_AsGeoJSON(ST_Transform(geom, 4326)) AS geojson
                     FROM walk_edge
                     WHERE blocked IS DISTINCT FROM TRUE;
                 """)
-                walk_edge_count = 0
-                for row in cur.fetchall():
-                    walk_edge_count += 1
-                    n1, n2 = str(row['node_from']), str(row['node_to'])
-                    length = float(row['length_m'] or 0)
-                    if length <= 0:
-                        continue
-                    weight = length / Config.WALK_SPEED_MS
-                    self.graph.add_node(n1, lon=row['x1'], lat=row['y1'])
-                    self.graph.add_node(n2, lon=row['x2'], lat=row['y2'])
-                    self.graph.add_edge(n1, n2, length_m=length, weight=weight,
-                                        mode='walk', edge_id=f"walk_{row['gid']}")
+                import json as _json
+                import hashlib as _hl
+                all_rows = cur.fetchall()
+                walk_edge_count = len(all_rows)
 
-                walk_node_ids = set(self.graph.nodes())
-                # 🆕 连通性检查
+                MERGE_RADIUS_M = 300
+                MERGE_RADIUS_DEG = MERGE_RADIUS_M / 85000
+                CELL_DEG = MERGE_RADIUS_DEG * 1.3
+
+                endpoints = []
+                edges_info = []
+                for row in all_rows:
+                    x1, y1 = float(row['x1']), float(row['y1'])
+                    x2, y2 = float(row['x2']), float(row['y2'])
+                    length = float(row['length_m'] or 0)
+                    endpoints.append((x1, y1))
+                    idx_s = len(endpoints) - 1
+                    endpoints.append((x2, y2))
+                    idx_e = len(endpoints) - 1
+                    edges_info.append({
+                        'gid': row['gid'],
+                        'length': length,
+                        'idx_s': idx_s,
+                        'idx_e': idx_e,
+                        'geojson': row['geojson'],
+                    })
+
+                grid = {}
+                for i, (lon, lat) in enumerate(endpoints):
+                    cx, cy = int(lon / CELL_DEG), int(lat / CELL_DEG)
+                    grid.setdefault((cx, cy), []).append(i)
+
+                parent = list(range(len(endpoints)))
+                def _uf_find(x):
+                    while parent[x] != x:
+                        parent[x] = parent[parent[x]]
+                        x = parent[x]
+                    return x
+                def _uf_union(a, b):
+                    ra, rb = _uf_find(a), _uf_find(b)
+                    if ra != rb:
+                        parent[ra] = rb
+
+                for (cx, cy), idxs in grid.items():
+                    nbrs = []
+                    for ddx in (-1, 0, 1):
+                        for ddy in (-1, 0, 1):
+                            for ni in grid.get((cx + ddx, cy + ddy), []):
+                                nbrs.append(ni)
+                    for a in idxs:
+                        ax, ay = endpoints[a]
+                        for b in nbrs:
+                            if b <= a:
+                                continue
+                            bx, by = endpoints[b]
+                            if abs(ax - bx) > MERGE_RADIUS_DEG or abs(ay - by) > MERGE_RADIUS_DEG:
+                                continue
+                            if _m.hypot((ax - bx) * 85000, (ay - by) * 111000) < MERGE_RADIUS_M:
+                                _uf_union(a, b)
+
+                node_groups = {}
+                for i in range(len(endpoints)):
+                    node_groups.setdefault(_uf_find(i), []).append(i)
+
+                merged_id = [None] * len(endpoints)
+                merged_coords = {}
+                for root, members in node_groups.items():
+                    lons = [endpoints[i][0] for i in members]
+                    lats = [endpoints[i][1] for i in members]
+                    avg_lon = sum(lons) / len(lons)
+                    avg_lat = sum(lats) / len(lats)
+                    h = _hl.md5(f"{avg_lon:.5f}_{avg_lat:.5f}".encode()).hexdigest()[:12]
+                    new_nid = f"n_{h}"
+                    merged_coords[new_nid] = (avg_lon, avg_lat)
+                    for i in members:
+                        merged_id[i] = new_nid
+
+                _edge_coords_cache = {}
+                for ei, info in enumerate(edges_info):
+                    if info['length'] <= 0:
+                        continue
+                    n1 = merged_id[info['idx_s']]
+                    n2 = merged_id[info['idx_e']]
+                    if n1 == n2:
+                        continue
+                    weight = info['length'] / Config.WALK_SPEED_MS
+                    edge_coords = None
+                    if info['geojson']:
+                        try:
+                            gj = _json.loads(info['geojson'])
+                            edge_coords = gj.get('coordinates', [])
+                        except Exception:
+                            pass
+                    self.graph.add_node(n1, lon=merged_coords[n1][0], lat=merged_coords[n1][1])
+                    self.graph.add_node(n2, lon=merged_coords[n2][0], lat=merged_coords[n2][1])
+                    existing = self.graph.get_edge_data(n1, n2)
+                    if existing and existing.get('mode') == 'walk':
+                        if edge_coords and len(edge_coords) > (existing.get('_ec_count', 2) or 2):
+                            existing['edge_coords'] = edge_coords
+                            existing['_ec_count'] = len(edge_coords)
+                    else:
+                        self.graph.add_edge(n1, n2, length_m=info['length'], weight=weight,
+                                            mode='walk', edge_id=f"walk_{info['gid']}",
+                                            edge_coords=edge_coords,
+                                            _ec_count=len(edge_coords) if edge_coords else 2)
+
+                _walk_nodes_before = set(n for n in self.graph.nodes() if not str(n).startswith('metro_'))
                 try:
-                    largest_cc = max(nx.connected_components(self.graph), key=len)
-                    connected_nodes = len(largest_cc)
-                    isolated = len(walk_node_ids) - connected_nodes
-                    log.info(f"   walk_edge 加载: {walk_edge_count} 条边, {len(walk_node_ids)} 节点, "
-                             f"最大连通分量 {connected_nodes} 节点, 孤立 {isolated} 个")
-                    # 孤立节点清理
-                    if isolated > 0:
-                        for nid in list(walk_node_ids):
-                            if nid not in largest_cc:
-                                self.graph.remove_node(nid)
-                        log.info(f"   🗑️ 已清理 {isolated} 个孤立 walk 节点")
+                    cc_list = sorted(nx.connected_components(self.graph), key=len, reverse=True)
+                    MIN_CC_SIZE = 10
+                    kept = set()
+                    removed = 0
+                    for cc in cc_list:
+                        if len(cc) >= MIN_CC_SIZE:
+                            kept.update(cc)
+                        else:
+                            removed += len(cc)
+                    for nid in list(_walk_nodes_before):
+                        if nid not in kept:
+                            self.graph.remove_node(nid)
+                    log.info(f"   walk_edge 合并加载: {walk_edge_count} 原始边 → "
+                             f"{len(cc_list)} 分量 → 保留 {sum(1 for c in cc_list if len(c)>=MIN_CC_SIZE)} 个大分量 "
+                             f"(>= {MIN_CC_SIZE} 节点), 清理 {removed} 个孤立节点")
+
+                    cc_after = sorted(nx.connected_components(self.graph), key=len, reverse=True)
+                    if len(cc_after) > 1:
+                        main_cc = cc_after[0]
+                        main_coords = {n: (self.graph.nodes[n]['lon'], self.graph.nodes[n]['lat']) for n in main_cc}
+                        BRIDGE_THRESHOLD_M = 3000
+                        BRIDGE_MAX_PER_CC = 2
+                        bridged = 0
+                        for cc in cc_after[1:]:
+                            cc_coords = [(n, self.graph.nodes[n]['lon'], self.graph.nodes[n]['lat']) for n in cc]
+                            local_best = []
+                            for nid, lon, lat in cc_coords:
+                                best_d, best_main = float('inf'), None
+                                for mn, (mx, my) in main_coords.items():
+                                    d = _m.hypot((mx - lon) * 85000, (my - lat) * 111000)
+                                    if d < best_d:
+                                        best_d, best_main = d, mn
+                                local_best.append((best_d, nid, best_main))
+                            local_best.sort()
+                            for d, nid, main_nid in local_best[:BRIDGE_MAX_PER_CC]:
+                                if d > BRIDGE_THRESHOLD_M:
+                                    break
+                                if self.graph.has_edge(nid, main_nid):
+                                    continue
+                                w = Config.WALK_SPEED_MS
+                                self.graph.add_edge(
+                                    nid, main_nid,
+                                    length_m=round(d, 1),
+                                    weight=(d / w) * 1.3,
+                                    mode='walk',
+                                    edge_id=f"bridge_{nid}_{main_nid}",
+                                    edge_coords=[
+                                        [cc_coords[0][1], cc_coords[0][2]],
+                                        [main_coords[main_nid][0], main_coords[main_nid][1]],
+                                    ],
+                                    _ec_count=2,
+                                )
+                                bridged += 1
+                        if bridged > 0:
+                            log.info(f"   🔗 跨分量虚拟桥接: {bridged} 条 (阈值={BRIDGE_THRESHOLD_M}m, 每分量最多 {BRIDGE_MAX_PER_CC})")
                 except Exception as e:
                     log.warning(f"   连通性检查跳过: {e}")
 

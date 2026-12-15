@@ -138,10 +138,9 @@ def nearby():
 #    方案 A（推荐）：设环境变量  set LLM_API_KEY=sk-xxx
 #    方案 B（懒人）：直接把下面 LLM_API_KEY 改成你的 key 字符串
 # ============================================================
-LLM_API_KEY  = os.environ.get('LLM_API_KEY', 'sk-9cd3ccb1d73944c38b6015097250548d')                    # ← 🔑 key
-LLM_API_URL  = 'https://api.deepseek.com/v1/chat/completions'       # ← 🔑 换你的 API 地址
-LLM_MODEL    = 'deepseek-chat'                                      # ← 🔑 换你的模型名
-
+LLM_API_KEY  = os.environ.get('LLM_API_KEY', 'sk-b5e5590c2c2c4eed80aa4874e60fedfd.tWJ72EHeaMTWfh8Z')
+LLM_API_URL  = 'https://open.bigmodel.cn/api/paas/v4/chat/completions'
+LLM_MODEL    = 'glm-4-flash'
 
 def _get_pool_context(conn, spot_id):
     with conn.cursor() as cur:
